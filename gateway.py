@@ -126,8 +126,69 @@ def _client_sock_eof(sock):
 
 
 def _is_local_ip(ip):
-    s = str(ip or "").strip()
+    s = str(ip or "").strip().lower()
     return s in LOCAL_HOSTS or s.startswith("127.")
+
+
+def _extract_ip_tag(raw_ip, fallback_tag="local"):
+    """从 IPv4（或 IPv4-mapped IPv6）提取最后一段；回环/无效则回退 fallback_tag。"""
+    s = str(raw_ip or "").strip()
+    if not s or _is_local_ip(s):
+        return fallback_tag or "local"
+    if s.lower().startswith("::ffff:"):
+        s = s[7:]
+    m = re.fullmatch(r"(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})", s)
+    if m:
+        return m.group(4)
+    return fallback_tag or "local"
+
+
+def _detect_local_lan_ip(cfg_lan_ip=""):
+    """探测本机首选局域网 IPv4（优先读配置 network.lan_ip），失败返回空串。"""
+    cand = str(cfg_lan_ip or "").strip()
+    if cand and not _is_local_ip(cand):
+        return cand
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.setblocking(False)
+        try:
+            s.connect(("8.8.8.8", 80))
+            ip = s.getsockname()[0]
+            if ip and not _is_local_ip(ip):
+                return ip
+        finally:
+            s.close()
+    except Exception:
+        pass
+    try:
+        ip = socket.gethostbyname(socket.gethostname())
+        if ip and not _is_local_ip(ip):
+            return ip
+    except Exception:
+        pass
+    return ""
+
+
+def resolve_client_identity(raw_ip, base_name, origin_ip_hdr="", origin_client_hdr="",
+                            local_ip="", local_ip_tag="local", is_mesh_verified=False):
+    """统一解析客户端来源 IP 末段与展示名 <ip_tag>-<tool_name>（防重复前缀）。"""
+    o_ip = str(origin_ip_hdr or "").strip() if is_mesh_verified else ""
+    o_cli = str(origin_client_hdr or "").strip() if is_mesh_verified else ""
+    via_mesh = bool(is_mesh_verified and (o_ip or o_cli))
+    eff_ip = o_ip or str(raw_ip or "").strip()
+    if not eff_ip or _is_local_ip(eff_ip):
+        eff_ip = local_ip or eff_ip
+    origin_ip_tag = _extract_ip_tag(eff_ip, fallback_tag=local_ip_tag)
+    tool_name = (o_cli or str(base_name or "client")).strip() or "client"
+    prefix = f"{origin_ip_tag}-"
+    client_label = tool_name if tool_name.startswith(prefix) else f"{prefix}{tool_name}"
+    return {
+        "client_label": client_label,
+        "base_name": tool_name,
+        "origin_ip": eff_ip,
+        "origin_ip_tag": origin_ip_tag,
+        "via_mesh": via_mesh,
+    }
 
 
 def _atomic_write_json(path, data):
@@ -490,16 +551,21 @@ class BillingTracker:
             "cost_cny": round(cny, 6), "cost_usd": round(usd, 6),
         }
 
-    def record(self, key_id, key_name, prompt_tok, completion_tok, cached_tok=0, images=0):
+    def record(self, key_id, key_name, prompt_tok, completion_tok, cached_tok=0, images=0, bucket_key=None, origin_ip_tag=""):
         info = self.calc_cost(prompt_tok, completion_tok, cached_tok=cached_tok, images=images)
         day = time.strftime("%Y-%m-%d")
+        eff_bucket = str(bucket_key or key_id)
         with self._lock:
             bucket = self._data.setdefault(day, {})
-            rec = bucket.setdefault(key_id, {
+            rec = bucket.setdefault(eff_bucket, {
+                "key_id": key_id,
                 "name": key_name or key_id, "calls": 0,
                 "prompt_tokens": 0, "cached_tokens": 0, "completion_tokens": 0,
                 "cost_cny": 0.0, "cost_usd": 0.0,
             })
+            rec["key_id"] = key_id
+            if origin_ip_tag:
+                rec["origin_ip_tag"] = origin_ip_tag
             if key_name:
                 rec["name"] = key_name
             rec["calls"] = int(rec.get("calls") or 0) + 1
@@ -550,9 +616,9 @@ class BillingTracker:
                 continue
             d_cny = d_usd = 0.0
             for kid, rec in entries.items():
-                if key_id and kid != key_id:
-                    continue
                 if not isinstance(rec, dict):
+                    continue
+                if key_id and kid != key_id and rec.get("key_id") != key_id:
                     continue
                 rc = float(rec.get("cost_cny") or 0.0)
                 ru = float(rec["cost_usd"]) if rec.get("cost_usd") is not None else round(rc * 0.15, 6)
@@ -693,7 +759,9 @@ class ConcurrencyQueue:
         self._lock = threading.Lock()
         self._qcond = threading.Condition()
         self._waiters = []
+        self._active_map = {}
         self._seq = 0
+        self._req_seq = 0
         self.active_text = 0
         self.active_holder = None
         self.last_served_key = ""
@@ -845,11 +913,23 @@ class ConcurrencyQueue:
             pick["granted"] = True
             self.active_text += 1
             self.last_served_key = pick["key_id"]
+            now_ts = time.time()
             self.active_holder = {
                 "key_id": pick["key_id"],
                 "label": pick["label"],
                 "priority": pick["base_priority"],
-                "started_at": time.time(),
+                "started_at": now_ts,
+            }
+            self._active_map[pick["req_id"]] = {
+                "req_id": pick["req_id"],
+                "client": pick["client"],
+                "origin_ip_tag": pick["origin_ip_tag"],
+                "priority": f"P{pick['base_priority']}",
+                "tier": pick["tier"],
+                "model": pick["model"],
+                "prompt_tokens": int(pick["prompt_tokens"] or 0),
+                "started_at": now_ts,
+                "via_mesh": bool(pick["via_mesh"]),
             }
             granted += 1
         if granted:
@@ -857,10 +937,12 @@ class ConcurrencyQueue:
         return granted
 
     def acquire(self, timeout=None, priority=1, label="", key_id="",
-                cancel_event=None, client_sock=None, reuse_seq=None, reuse_boosted=False, reuse_passed=0):
+                cancel_event=None, client_sock=None, reuse_seq=None, reuse_boosted=False, reuse_passed=0,
+                meta=None):
         prio = max(0, min(2, int(priority)))
         eff_timeout = self.queue_timeout_s if timeout is None else float(timeout)
         eff_key = str(key_id or label or "")
+        m = meta if isinstance(meta, dict) else {}
         if (cancel_event is not None and cancel_event.is_set()) or _client_sock_eof(client_sock):
             return False
         start = time.monotonic()
@@ -871,8 +953,13 @@ class ConcurrencyQueue:
             else:
                 seq = int(reuse_seq)
                 self._seq = max(self._seq, seq)
+            req_id = str(m.get("req_id") or "")
+            if not req_id:
+                self._req_seq += 1
+                req_id = f"r{self._req_seq}"
             me = {
                 "seq": seq,
+                "req_id": req_id,
                 "priority": -1 if reuse_boosted else prio,
                 "base_priority": prio,
                 "passed": int(reuse_passed or 0),
@@ -880,6 +967,13 @@ class ConcurrencyQueue:
                 "granted": False,
                 "label": label,
                 "key_id": eff_key,
+                "client": str(m.get("client") or label or eff_key),
+                "origin_ip_tag": str(m.get("origin_ip_tag") or ""),
+                "tier": str(m.get("tier") or ""),
+                "model": str(m.get("model") or ""),
+                "prompt_tokens": int(m.get("prompt_tokens") or 0),
+                "via_mesh": bool(m.get("via_mesh", False)),
+                "enqueued_at": float(m.get("enqueued_at") or time.time()),
             }
             self._waiters.append(me)
             self._grant_locked()
@@ -900,27 +994,39 @@ class ConcurrencyQueue:
         self._tls.ticket = me
         return True
 
-    def release(self):
+    def release(self, req_id=None):
+        tk = getattr(self._tls, "ticket", None)
+        rid = req_id or (tk.get("req_id") if isinstance(tk, dict) else None)
         with self._qcond:
+            if rid and rid in self._active_map:
+                self._active_map.pop(rid, None)
             self.active_text = max(0, self.active_text - 1)
             if self.active_text == 0:
                 self.active_holder = None
+                self._active_map.clear()
             self._grant_locked()
             self._qcond.notify_all()
         self._tls.ticket = None
 
     def yield_slot(self, timeout=None, cancel_event=None, client_sock=None):
-        """补刀前让路：释放槽位并保留原入队序号 seq、老化 bonus 与 passed 计数重新排队。"""
+        """补刀前让路：释放槽位并保留原入队序号 seq、老化 bonus、passed 计数与元数据重新排队。"""
         tk = getattr(self._tls, "ticket", None)
         if not tk:
             return True
         seq, prio, label, key_id = tk["seq"], tk["base_priority"], tk["label"], tk["key_id"]
         boosted, passed = tk["boosted"], tk.get("passed", 0)
-        self.release()
+        saved_meta = {
+            "req_id": tk.get("req_id"), "client": tk.get("client"),
+            "origin_ip_tag": tk.get("origin_ip_tag"), "tier": tk.get("tier"),
+            "model": tk.get("model"), "prompt_tokens": tk.get("prompt_tokens"),
+            "via_mesh": tk.get("via_mesh"), "enqueued_at": tk.get("enqueued_at"),
+        }
+        self.release(req_id=tk.get("req_id"))
         return self.acquire(
             timeout=timeout, priority=prio, label=label, key_id=key_id,
             cancel_event=cancel_event, client_sock=client_sock,
             reuse_seq=seq, reuse_boosted=boosted, reuse_passed=passed,
+            meta=saved_meta,
         )
 
     def yield_and_reacquire(self, timeout=None, cancel_event=None, client_sock=None):
@@ -928,16 +1034,56 @@ class ConcurrencyQueue:
         return self.yield_slot(timeout=timeout, cancel_event=cancel_event, client_sock=client_sock)
 
     def snapshot(self):
+        now = time.time()
         with self._qcond:
             holder = None
             if self.active_holder:
                 st = float(self.active_holder["started_at"])
-                holder = {**self.active_holder, "held_s": round(max(0.0, time.time() - st), 1)}
+                holder = {**self.active_holder, "held_s": round(max(0.0, now - st), 1)}
+            active_list = [
+                {
+                    "req_id": v["req_id"],
+                    "client": v["client"],
+                    "origin_ip_tag": v["origin_ip_tag"],
+                    "priority": v["priority"],
+                    "tier": v["tier"],
+                    "model": v["model"],
+                    "prompt_tokens": v["prompt_tokens"],
+                    "elapsed_s": round(max(0.0, now - float(v["started_at"])), 1),
+                    "via_mesh": bool(v["via_mesh"]),
+                }
+                for v in sorted(self._active_map.values(), key=lambda x: x["started_at"])
+            ]
+            ordered_w = sorted(
+                self._waiters,
+                key=lambda x: (
+                    x["priority"],
+                    1 if (self.last_served_key and x["key_id"] == self.last_served_key) else 0,
+                    x["seq"],
+                ),
+            )
+            waiting_list = [
+                {
+                    "pos": idx,
+                    "req_id": w["req_id"],
+                    "client": w["client"],
+                    "origin_ip_tag": w["origin_ip_tag"],
+                    "priority": f"P{w['base_priority']}",
+                    "tier": w["tier"],
+                    "model": w["model"],
+                    "prompt_tokens": w["prompt_tokens"],
+                    "wait_s": round(max(0.0, now - float(w["enqueued_at"])), 1),
+                    "via_mesh": bool(w["via_mesh"]),
+                }
+                for idx, w in enumerate(ordered_w, 1)
+            ]
             return {
                 "active_text": self.active_text,
                 "max_slots": self.max_slots,
                 "queue_length": len(self._waiters),
                 "active_holder": holder,
+                "active_requests": active_list,
+                "waiting_queue": waiting_list,
                 "aging_boosts": self.total_aging_boosts,
             }
 
@@ -2458,6 +2604,8 @@ class StrataGatewayServer(ExclusiveThreadingHTTPServer):
         self.backend_host = str(net.get("backend_host", "127.0.0.1"))
         self.backend_port = int(net.get("backend_port", 8083))
         self.backend_api_key = str(net.get("backend_api_key", ""))
+        self.local_lan_ip = _detect_local_lan_ip(net.get("lan_ip", ""))
+        self.local_ip_tag = _extract_ip_tag(self.local_lan_ip, fallback_tag="local")
         self.proto_translate = cm.resolve_protocol_translate(gw)
         self.cont_enabled, self.cont_max_rounds = _resolve_cont_config(gw)
         lb_cfg = cm.resolve_loop_breaker_config(gw)
@@ -2501,6 +2649,8 @@ class StrataGatewayServer(ExclusiveThreadingHTTPServer):
             guard_redline=st["guard_threshold"],
             decode_tps=spd.get("decode_last") or spd.get("decode_avg") or 0.0,
             gpu_status=self.gpu.get_status(),
+            active_requests=st.get("active_requests"),
+            waiting_queue=st.get("waiting_queue"),
         )
 
     def record_recent(self, entry):
@@ -2564,18 +2714,28 @@ class GatewayHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
 
-    def _auth(self):
+    def _auth_full(self, is_mesh_verified=False):
+        srv = self.server
         client_ip = self.client_address[0] if self.client_address else ""
         _, shdr = extract_client_session_id(self.headers)
-        ok, kid, kname = self.server.key_manager.authenticate(self.headers, client_ip, session_hdr_name=shdr)
+        ok, kid, base_name = srv.key_manager.authenticate(self.headers, client_ip, session_hdr_name=shdr)
         if not ok:
-            self._send_error_json(401, kname)
+            self._send_error_json(401, base_name)
             return None
-        origin_client = (self.headers.get("X-Strata-Origin-Client") or "").strip()
-        origin_node = (self.headers.get("X-Strata-Origin-Node") or "").strip()
-        if origin_client and origin_node:
-            kname = f"{origin_client} (来自{origin_node})"
-        return kid, kname
+        ident = resolve_client_identity(
+            raw_ip=client_ip,
+            base_name=base_name,
+            origin_ip_hdr=self.headers.get("X-Strata-Origin-IP", ""),
+            origin_client_hdr=self.headers.get("X-Strata-Origin-Client", ""),
+            local_ip=srv.local_lan_ip,
+            local_ip_tag=srv.local_ip_tag,
+            is_mesh_verified=is_mesh_verified,
+        )
+        return kid, ident
+
+    def _auth(self):
+        res = self._auth_full(is_mesh_verified=False)
+        return (res[0], res[1]["client_label"]) if res is not None else None
 
     def do_OPTIONS(self):
         self.send_response(204)
@@ -2695,6 +2855,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 "billing_today": bill_all.get(today, {}), "billing_month": m_sum,
                 "billing_all": bill_all, "speed_today": srv.speed.summary(today),
                 "gpu": srv.gpu.get_status(), "concurrency": conc,
+                "active_requests": conc.get("active_requests") or [],
+                "waiting_queue": conc.get("waiting_queue") or [],
                 "strata_metrics": srv.queue.get_strata_metrics(),
                 "runtime": rt, "auto_spec": srv.profile.get("auto_spec") or {},
                 "auto_counts": ac, "recent_requests": rec,
@@ -2765,7 +2927,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
             raise ValueError("Payload too large (>100MB)")
         return self.rfile.read(clen) if clen > 0 else b""
 
-    def _proxy_to_peer(self, peer, raw_body, key_name, rewrite_model="", mode="explicit"):
+    def _proxy_to_peer(self, peer, raw_body, key_name, rewrite_model="", mode="explicit",
+                       origin_ip="", origin_client=""):
         srv = self.server
         if rewrite_model and raw_body:
             try:
@@ -2777,12 +2940,15 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 pass
         u = urlparse(peer["url"])
         host, port = u.hostname, u.port or (443 if u.scheme == "https" else 80)
+        eff_origin_ip = str(origin_ip or srv.local_lan_ip or "127.0.0.1")
+        eff_origin_cli = str(origin_client or key_name)
         headers = {
             "Content-Type": self.headers.get("Content-Type", "application/json"),
             "Content-Length": str(len(raw_body)),
             "X-Strata-Hop": "1",
             "X-Strata-Origin-Node": srv.node_cfg.get("display_name") or srv.node_cfg.get("node_id"),
-            "X-Strata-Origin-Client": key_name,
+            "X-Strata-Origin-IP": eff_origin_ip,
+            "X-Strata-Origin-Client": eff_origin_cli,
         }
         headers.update(srv.mesh.build_outbound_headers(peer))
         if peer.get("api_key"):
@@ -2837,17 +3003,22 @@ class GatewayHandler(BaseHTTPRequestHandler):
         t0 = time.time()
         srv = self.server
         # 任何携带跨机标识或跳数头的 POST 请求，必须先通过恒定时间 cluster_id + secret 双向校验
-        if any(self.headers.get(h) for h in ("X-Strata-Hop", "X-Cluster-ID", "X-Cluster-Token", "X-Strata-Origin-Node")):
+        is_mesh_req = any(self.headers.get(h) for h in ("X-Strata-Hop", "X-Cluster-ID", "X-Cluster-Token", "X-Strata-Origin-Node"))
+        if is_mesh_req:
             ok_c, code_c, msg_c = srv.mesh.verify_cluster_headers(self.headers)
             if not ok_c:
                 cip = self.client_address[0] if self.client_address else ""
                 LOG.write_line("gateway", f"[CLUSTER-AUTH] 拒绝跨机 POST {self.path} from={cip} code={code_c}")
                 self._send_json(403, {"error": {"code": code_c, "message": msg_c}})
                 return
-        auth = self._auth()
+        auth = self._auth_full(is_mesh_verified=is_mesh_req)
         if auth is None:
             return
-        kid, kname = auth
+        kid, ident = auth
+        kname = ident["client_label"]
+        origin_ip_tag = ident["origin_ip_tag"]
+        via_mesh = ident["via_mesh"]
+        bill_bucket = f"{origin_ip_tag}:{kid}"
         path = urlparse(self.path).path.rstrip("/") or "/"
         # 兼容 /v1/v1/* 错误前缀
         if path.startswith("/v1/v1/"):
@@ -2922,7 +3093,11 @@ class GatewayHandler(BaseHTTPRequestHandler):
             if route["mode"] == "explicit" and (not peer["online"] or peer["breaker"]["state"] == "Open"):
                 self._send_error_json(503, f"目标节点 {peer['node_id']} 当前离线或熔断打开")
                 return
-            self._proxy_to_peer(peer, raw_body, kname, rewrite_model=route.get("rewrite_model", ""), mode=route["mode"])
+            self._proxy_to_peer(
+                peer, raw_body, kname,
+                rewrite_model=route.get("rewrite_model", ""), mode=route["mode"],
+                origin_ip=ident["origin_ip"], origin_client=ident["base_name"],
+            )
             return
 
         # 协议翻译开关（默认 0.1.94 原生三协议直通）
@@ -3092,10 +3267,19 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 hb_thread = threading.Thread(target=_hb_loop, daemon=True)
                 hb_thread.start()
 
+            q_meta = {
+                "client": kname,
+                "origin_ip_tag": origin_ip_tag,
+                "tier": task_label,
+                "model": body.get("model") or active_model,
+                "prompt_tokens": int(est_tok or 0),
+                "via_mesh": via_mesh,
+            }
             if not srv.queue.acquire(
-                priority=prio, label=kname, key_id=kid,
+                priority=prio, label=kname, key_id=bill_bucket,
                 cancel_event=cancel_ev,
                 client_sock=None if is_stream else getattr(self, "connection", None),
+                meta=q_meta,
             ):
                 if cancel_ev.is_set() or client_gone[0]:
                     return
@@ -3169,7 +3353,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     srv.prefix_diag.check_cache_cliff(upstream_sid, p_tok, cac_tok, fp_info)
                     bill_p = p_tok + cont_prompt
                     bill_c = min(bill_p, cac_tok + cont_prompt)
-                    srv.billing.record(kid, kname, bill_p, c_tok, cached_tok=bill_c, images=1 if has_img else 0)
+                    srv.billing.record(kid, kname, bill_p, c_tok, cached_tok=bill_c, images=1 if has_img else 0, bucket_key=bill_bucket, origin_ip_tag=origin_ip_tag)
                     # Decode 速度只统计纯净主流式阶段，绝不被补刀耗时污染
                     dec_s = max(0.05, t_stream_end - (t_up + ((ttft_ms or 0) / 1000.0)))
                     tps = round(main_compl_t / dec_s, 1) if main_compl_t >= 8 else 0.0
@@ -3226,7 +3410,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     tot_ms = int((time.time() - t0) * 1000)
                     srv.ctx_guard.calibrate(est_tok, p_tok)
                     srv.prefix_diag.check_cache_cliff(upstream_sid, p_tok, cac_tok, fp_info)
-                    srv.billing.record(kid, kname, p_tok, c_tok, cached_tok=cac_tok, images=1 if has_img else 0)
+                    srv.billing.record(kid, kname, p_tok, c_tok, cached_tok=cac_tok, images=1 if has_img else 0, bucket_key=bill_bucket, origin_ip_tag=origin_ip_tag)
                     dec_s = max(0.05, (time.time() - t_up) - ((ttft_ms or 0) / 1000.0))
                     tps = round(c_tok / dec_s, 1) if c_tok >= 8 else 0.0
                     if tps > 0:
@@ -3295,7 +3479,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     srv.prefix_diag.check_cache_cliff(upstream_sid, p_tok, cac_tok, fp_info)
                     bill_p = p_tok + cont_prompt
                     bill_c = min(bill_p, cac_tok + cont_prompt)
-                    bill_info = srv.billing.record(kid, kname, bill_p, c_tok, cached_tok=bill_c, images=1 if has_img else 0)
+                    bill_info = srv.billing.record(kid, kname, bill_p, c_tok, cached_tok=bill_c, images=1 if has_img else 0, bucket_key=bill_bucket, origin_ip_tag=origin_ip_tag)
                     _inject_usage_cost(u, bill_info)
                     data["usage"] = adjust_usage_for_client(u, guard_triggered, guard_saved)
                     tot_ms = int((time.time() - t0) * 1000)

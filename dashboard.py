@@ -152,7 +152,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   th { text-align: left; padding: 9px 11px; color: var(--text-muted); border-bottom: 1px solid rgba(255,255,255,0.08); font-size: 11px; text-transform: uppercase; }
   td { padding: 10px 11px; border-bottom: 1px solid rgba(255,255,255,0.04); font-family: var(--mono); color: #cbd5e1; }
   tr:hover td { background: rgba(0,240,255,0.035); color: #fff; }
-  .key-pill { background: rgba(0,240,255,0.12); color: var(--accent); padding: 2px 7px; border-radius: 5px; font-size: 11px; border: 1px solid rgba(0,240,255,0.28); }
+  .key-pill { background: rgba(0,240,255,0.12); color: var(--accent); padding: 2px 7px; border-radius: 5px; font-size: 11px; border: 1px solid rgba(0,240,255,0.28); white-space: nowrap; display: inline-block; }
+  .live-q-grid { display: grid; grid-template-columns: 1fr 1.4fr; gap: 12px; }
+  @media (max-width: 900px) { .live-q-grid { grid-template-columns: 1fr; } }
+  .live-q-box { background: rgba(0,0,0,0.40); border: 1px solid rgba(56,189,248,0.16); border-radius: 10px; padding: 10px 13px; min-height: 54px; }
+  .live-q-item { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; font-family: var(--mono); padding: 5px 0; }
+  .live-q-item:not(:last-child) { border-bottom: 1px solid rgba(255,255,255,0.06); }
+  .mesh-tag { background: rgba(176,38,255,0.18); color: #d8b4fe; border: 1px solid rgba(176,38,255,0.45); border-radius: 4px; padding: 1px 5px; font-size: 10px; margin-left: 4px; }
 
   .heatmap-nav { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .btn-nav { background: rgba(255,255,255,0.05); border: 1px solid var(--border); color: #fff; padding: 4px 10px; border-radius: 6px; cursor: pointer; font-size: 12px; font-family: var(--mono); }
@@ -215,6 +221,24 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <div style="font-family:var(--mono);color:#00f0ff;" id="gpu-strip-vram">-</div>
     </div>
     <div class="gpu-bar-wrap"><div class="gpu-bar-fill" id="gpu-bar-fill" style="width:0%;"></div></div>
+  </div>
+
+  <!-- 实时执行与排队队列 -->
+  <div class="panel" id="live-queue-panel" style="padding:13px 18px;">
+    <div class="panel-title" style="margin-bottom:10px;">
+      <span>🚦 实时执行与排队队列</span>
+      <span id="live-q-summary" class="badge">同步中...</span>
+    </div>
+    <div class="live-q-grid">
+      <div class="live-q-box">
+        <div style="font-size:11px;color:var(--text-muted);margin-bottom:6px;font-weight:600;">正在执行 (Active)</div>
+        <div id="live-active-list"><span style="color:var(--text-muted);font-size:12px;">当前空闲</span></div>
+      </div>
+      <div class="live-q-box">
+        <div style="font-size:11px;color:var(--text-muted);margin-bottom:6px;font-weight:600;">排队等待 (Waiting)</div>
+        <div id="live-waiting-list"><span style="color:#00ff9d;font-size:12px;">✅ 当前队列空闲</span></div>
+      </div>
+    </div>
   </div>
 
   <!-- 8 指标卡片 -->
@@ -488,6 +512,56 @@ function renderMesh(mesh) {
   grid.innerHTML = html;
 }
 
+const TASK_LABELS = {
+  math_algorithm: '🧮 数理与审计',
+  deep_engineering: '🔥 深度攻坚',
+  coding_standard: '🎯 常规编码',
+  agent_tool_err: '🩺 工具排错',
+  general_balanced: '⚖️ 常规分析',
+  agent_tool: '🔧 工具流转',
+  lightweight: '🪶 轻量问答',
+  quick_reply: '⚡ 极速短答',
+  coding: '🎯 编程开发',
+  math: '🧮 数学逻辑',
+  tools: '🔧 工具调用',
+  rag: '📚 知识检索',
+  writing: '✍️ 文学创作',
+  chat: '💬 通用对话',
+};
+function fmtTask(t) {
+  if (!t) return '-';
+  const key = String(t).replace(/^auto:/, '');
+  return TASK_LABELS[key] || String(t);
+}
+function fmtTokCompact(n) {
+  n = Number(n) || 0;
+  return n >= 1000 ? Math.round(n / 1024) + 'K tok' : n + ' tok';
+}
+
+function renderLiveQueue(activeList, waitingList) {
+  const actEl = document.getElementById('live-active-list');
+  const waitEl = document.getElementById('live-waiting-list');
+  const sumEl = document.getElementById('live-q-summary');
+  const acts = Array.isArray(activeList) ? activeList : [];
+  const waits = Array.isArray(waitingList) ? waitingList : [];
+  if (sumEl) {
+    sumEl.className = waits.length > 0 ? 'badge badge-warn' : (acts.length > 0 ? 'badge badge-ok' : 'badge');
+    sumEl.innerText = `执行 ${acts.length} · 等待 ${waits.length}`;
+  }
+  if (actEl) {
+    actEl.innerHTML = acts.length ? acts.map(a => {
+      const mtag = a.via_mesh ? '<span class="mesh-tag">[Mesh]</span>' : '';
+      return `<div class="live-q-item"><span><span class="key-pill" style="border-color:rgba(0,255,157,0.45);color:#00ff9d;">🟢 ${esc(a.client || '-')}</span>${mtag}</span><span style="color:var(--text-muted);">${esc(fmtTask(a.tier))} · ${fmtTokCompact(a.prompt_tokens)} · ${Number(a.elapsed_s || 0).toFixed(1)}s</span></div>`;
+    }).join('') : '<span style="color:var(--text-muted);font-size:12px;">当前空闲</span>';
+  }
+  if (waitEl) {
+    waitEl.innerHTML = waits.length ? waits.map(w => {
+      const mtag = w.via_mesh ? '<span class="mesh-tag">[Mesh]</span>' : '';
+      return `<div class="live-q-item"><span>#${esc(w.pos)} ⏳ <span class="key-pill">${esc(w.client || '-')}</span>${mtag} [${esc(w.priority || 'P1')}]</span><span style="color:var(--text-muted);">等 ${Number(w.wait_s || 0).toFixed(1)}s · ${fmtTokCompact(w.prompt_tokens)}</span></div>`;
+    }).join('') : '<span style="color:#00ff9d;font-size:12px;">✅ 当前队列空闲</span>';
+  }
+}
+
 async function refreshStats() {
   try {
     const res = await fetch('/v1/stats');
@@ -502,6 +576,7 @@ async function refreshStats() {
     const bt = d.billing_today || {};
     const bm = d.billing_month || {};
     const rt = d.runtime || {};
+    renderLiveQueue(d.active_requests || conc.active_requests || [], d.waiting_queue || conc.waiting_queue || []);
 
     document.getElementById('hdr-model').innerText = conc.model_name || '-';
     document.getElementById('hdr-family').innerText = d.model_family || '-';
@@ -590,27 +665,6 @@ async function refreshStats() {
     document.getElementById('slots-grid').innerHTML = slots.length ? slots.map(s => `<div class="slot-card"><div style="display:flex;justify-content:space-between;font-weight:700;font-size:12px;"><span>Slot #${s.slot_num}</span><span style="color:${s.is_active ? '#00ff9d' : '#94a3b8'};">${esc((s.stage||'idle').toUpperCase())}</span></div><div style="font-size:11px;color:var(--text-muted);font-family:var(--mono);margin-top:4px;">Prompt ${fmt(s.n_prompt)} / ${fmtCtx(s.n_ctx)} (${s.ctx_pct||0}%)</div><div class="gpu-bar-wrap"><div class="gpu-bar-fill" style="width:${Math.min(100, s.ctx_pct||0)}%;"></div></div></div>`).join('') : '<div style="color:var(--text-muted);font-size:12px;">暂无槽位数据</div>';
 
     // Auto spec table
-    const TASK_LABELS = {
-      math_algorithm: '🧮 数理与审计',
-      deep_engineering: '🔥 深度攻坚',
-      coding_standard: '🎯 常规编码',
-      agent_tool_err: '🩺 工具排错',
-      general_balanced: '⚖️ 常规分析',
-      agent_tool: '🔧 工具流转',
-      lightweight: '🪶 轻量问答',
-      quick_reply: '⚡ 极速短答',
-      coding: '🎯 编程开发',
-      math: '🧮 数学逻辑',
-      tools: '🔧 工具调用',
-      rag: '📚 知识检索',
-      writing: '✍️ 文学创作',
-      chat: '💬 通用对话',
-    };
-    const fmtTask = t => {
-      if (!t) return '-';
-      const key = String(t).replace(/^auto:/, '');
-      return TASK_LABELS[key] || String(t);
-    };
     const aspec = d.auto_spec || {};
     const acounts = d.auto_counts || {};
     document.getElementById('auto-tier-tag').innerText = d.model_family || '-';

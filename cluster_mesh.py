@@ -809,6 +809,8 @@ class ClusterMesh:
         guard_redline=0,
         decode_tps=0.0,
         gpu_status=None,
+        active_requests=None,
+        waiting_queue=None,
     ):
         meta = self.node_cfg.get("_meta") or {}
         model_cfg = self.node_cfg.get("model") or {}
@@ -828,6 +830,8 @@ class ClusterMesh:
             "is_idle": bool(is_idle),
             "queue_length": int(queue_length or 0),
             "active_holder": active_holder,
+            "active_requests": list(active_requests or []),
+            "waiting_queue": list(waiting_queue or []),
             "local_model_id": model_cfg.get("local_model_id") or model_cfg.get("name") or "local-model",
             "model_family": meta.get("model_family", "generic_chat"),
             "capability_tags": list(meta.get("capability_tags") or []),
