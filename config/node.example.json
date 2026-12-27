@@ -149,5 +149,9 @@
       "env": {},
       "wait_ready_s": 15
     }
-  ]
+  ],
+  "ui": {
+    "theme": "auto",
+    "auto_select_timeout_s": 0
+  }
 }

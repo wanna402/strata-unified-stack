@@ -13,6 +13,10 @@
       "text_loop_block": null
     }
   },
+  "ui": {
+    "theme": "auto",
+    "auto_select_timeout_s": 0
+  },
   "engine": {},
   "cluster": {}
 }

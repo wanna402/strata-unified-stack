@@ -141,19 +141,31 @@ def probe_json(url, timeout=0.8):
 
 
 def get_hardware_summary(control_dir=""):
-    gpu_name, vram_gb, vram_used_gb = "CPU 模式", 0.0, 0.0
+    gpu_name, vram_gb, vram_used_gb = "", 0.0, 0.0
+    gpu_temp_c, gpu_util = None, None
     ram_gb, ram_avail_gb = 0.0, 0.0
     try:
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         res = subprocess.run(
-            ["nvidia-smi", "--query-gpu=name,memory.total,memory.used", "--format=csv,noheader,nounits"],
+            ["nvidia-smi", "--query-gpu=name,memory.total,memory.used,temperature.gpu,utilization.gpu", "--format=csv,noheader,nounits"],
             capture_output=True, text=True, timeout=2.5, creationflags=flags,
         )
         if res.returncode == 0 and res.stdout.strip():
             parts = [p.strip() for p in res.stdout.strip().splitlines()[0].split(",")]
-            gpu_name = parts[0]
-            vram_gb = round(float(parts[1]) / 1024.0, 1)
-            vram_used_gb = round(float(parts[2]) / 1024.0, 1)
+            if len(parts) >= 3:
+                gpu_name = parts[0]
+                vram_gb = round(float(parts[1]) / 1024.0, 1)
+                vram_used_gb = round(float(parts[2]) / 1024.0, 1)
+            if len(parts) >= 4:
+                try:
+                    gpu_temp_c = int(float(parts[3]))
+                except Exception:
+                    pass
+            if len(parts) >= 5:
+                try:
+                    gpu_util = int(float(parts[4]))
+                except Exception:
+                    pass
     except Exception:
         pass
     try:
@@ -173,6 +185,7 @@ def get_hardware_summary(control_dir=""):
                 pass
     return {
         "gpu_name": gpu_name, "vram_gb": vram_gb, "vram_used_gb": vram_used_gb,
+        "gpu_temp_c": gpu_temp_c, "gpu_util": gpu_util,
         "ram_gb": ram_gb, "ram_avail_gb": ram_avail_gb,
         "cpu_threads": os.cpu_count() or 0, "engine_ver": eng_ver,
     }
@@ -229,8 +242,417 @@ def apply_engine_profile(node_cfg, profile_item):
     return cfg
 
 
-def select_engine_profile(node_cfg, selector="", interactive=True):
-    """选择要启动的模型档案（--profile 优先，其次交互菜单，否则首项）。"""
+def _resolve_ui_settings(node_cfg, force_preview=False):
+    ui = (node_cfg or {}).get("ui") or {}
+    theme = str(ui.get("theme") or "auto").strip().lower()
+    try:
+        timeout_s = max(0, int(ui.get("auto_select_timeout_s", 0)))
+    except (TypeError, ValueError):
+        timeout_s = 0
+    if theme not in ("auto", "rich", "ansi", "minimal"):
+        theme = "auto"
+
+    def _has_rich():
+        try:
+            import rich.console  # noqa: F401
+            import rich.panel  # noqa: F401
+            import rich.table  # noqa: F401
+            return True
+        except Exception:
+            return False
+
+    if theme == "minimal":
+        mode = "minimal"
+    elif theme == "ansi":
+        mode = "ansi" if (_ANSI or force_preview) else "minimal"
+    elif theme == "rich":
+        mode = "rich" if _has_rich() else ("ansi" if (_ANSI or force_preview) else "minimal")
+    else:
+        if _has_rich():
+            mode = "rich"
+        elif _ANSI or force_preview:
+            mode = "ansi"
+        else:
+            mode = "minimal"
+    return mode, timeout_s
+
+
+def _extract_profile_summary(profile_item, node_cfg):
+    explicit = str(profile_item.get("summary") or "").strip()
+    if explicit:
+        return explicit
+    eng = cm.deep_merge((node_cfg or {}).get("engine") or {}, profile_item.get("engine") or {})
+    tags = []
+    args = [str(x) for x in (eng.get("args") or [])]
+    payload = eng.get("config_payload") if isinstance(eng.get("config_payload"), dict) else {}
+
+    def _arg_val(flag):
+        if flag in args:
+            i = args.index(flag)
+            if i + 1 < len(args):
+                return args[i + 1]
+        return ""
+
+    kv = _arg_val("--kv") or payload.get("kv") or payload.get("kv_cache") or ""
+    if kv:
+        tags.append(f"KV={kv}")
+    spec = (eng.get("mtp") or {}).get("spec") or payload.get("spec") or _arg_val("--spec")
+    if spec:
+        tags.append(f"spec={spec}")
+    pf = _arg_val("--prefill") or payload.get("prefill")
+    if pf:
+        tags.append(f"prefill={pf}")
+    draft = str(payload.get("draft") or payload.get("draft_model") or "")
+    if draft:
+        tags.append(os.path.basename(draft).replace(".gguf", ""))
+    elif (eng.get("mtp") or {}).get("path"):
+        tags.append("MTP")
+    if (eng.get("vision") or {}).get("enabled") or "--vision" in args:
+        tags.append("vision")
+    return " · ".join(tags[:4]) if tags else str(eng.get("mode") or "strata")
+
+
+def _probe_peer_brief(peer, cluster_cfg):
+    cid = str((cluster_cfg or {}).get("cluster_id") or "")
+    sec = str((cluster_cfg or {}).get("cluster_secret") or "")
+    if not cm.is_cluster_configured(cid, sec):
+        return False, "本地隔离"
+    url = str(peer.get("url") or "").rstrip("/")
+    if not url:
+        return False, "未配地址"
+    hdrs = {"X-Cluster-ID": cid, "X-Cluster-Token": str(peer.get("cluster_secret") or sec)}
+    if peer.get("api_key"):
+        hdrs["Authorization"] = f"Bearer {peer['api_key']}"
+    try:
+        req = urllib.request.Request(f"{url}/api/cluster/status", headers=hdrs, method="GET")
+        with _LOCAL_OPENER.open(req, timeout=0.5) as r:
+            if r.status == 200:
+                d = json.loads(r.read().decode("utf-8", errors="replace"))
+                st = "空闲" if d.get("is_idle") else "忙碌"
+                return True, f"在线 ({st})"
+    except Exception:
+        pass
+    return False, "未启动"
+
+
+def collect_service_matrix(node_cfg):
+    """只读采集本机引擎、网关、已启用 sidecars 与 peers 状态矩阵。"""
+    net = node_cfg.get("network") or {}
+    eng = node_cfg.get("engine") or {}
+    cl = node_cfg.get("cluster") or {}
+    gw_port = int(net.get("listen_port", 8081))
+    eng_port = int(net.get("backend_port", 8083))
+    eng_mode = str(eng.get("mode") or "strata").lower()
+
+    rows = []
+    eng_ok = is_port_open(eng_port)
+    rows.append(("引擎", f"推理引擎", f":{eng_port} ({eng_mode})", eng_ok, "在线" if eng_ok else "未启动"))
+    gw_ok = is_port_open(gw_port)
+    rows.append(("网关", f"统一网关", f":{gw_port} (http)", gw_ok, "在线" if gw_ok else "未启动"))
+    for sc in get_enabled_sidecars(node_cfg):
+        ok = _sidecar_alive(sc)
+        rows.append(("侧挂", sc["name"], f":{sc['port']} (sidecar)", ok, "在线" if ok else "未启动"))
+    for p in cl.get("peers") or []:
+        if not isinstance(p, dict) or not p.get("url"):
+            continue
+        ok, label = _probe_peer_brief(p, cl)
+        name = str(p.get("display_name") or p.get("node_id") or "peer")
+        rows.append(("对端", name, str(p["url"]), ok, label))
+    return rows
+
+
+def _cluster_badge_info(node_cfg):
+    cl = (node_cfg or {}).get("cluster") or {}
+    cid = str(cl.get("cluster_id") or "").strip()
+    sec = str(cl.get("cluster_secret") or "").strip()
+    if cm.is_cluster_configured(cid, sec):
+        return True, f"🔒 {cid}"
+    return False, "⚠️ 本地隔离"
+
+
+def _make_rich_console(force_preview=False):
+    from rich.console import Console
+    return Console(force_terminal=True if force_preview else None, highlight=False)
+
+
+def _render_banner_rich(node_cfg, hw, rows, force_preview=False):
+    from rich import box
+    from rich.panel import Panel
+    from rich.table import Table
+    from rich.text import Text
+
+    con = _make_rich_console(force_preview)
+    net = node_cfg.get("network") or {}
+    mdl = node_cfg.get("model") or {}
+    meta = node_cfg.get("_meta") or {}
+    sha = cm.compute_core_sha256(BASE_DIR)
+    git_c, git_d = cm.get_git_info(BASE_DIR)
+    role = str(node_cfg.get("node_role") or "follower").upper()
+    role_style = "bold bright_green" if role == "MAINTAINER" else "bold cyan"
+    iso_ok, iso_txt = _cluster_badge_info(node_cfg)
+    iso_style = "bold bright_cyan" if iso_ok else "bold yellow"
+
+    title = Text()
+    title.append("⚡ STRATA UNIFIED STACK", style="bold bright_cyan")
+    title.append("  ·  ", style="dim")
+    title.append(str(node_cfg.get("display_name") or node_cfg.get("node_id") or "node"), style="bold white")
+    title.append(f"  [{role}]", style=role_style)
+
+    body = Text()
+    body.append("Git ", style="dim")
+    body.append(f"{git_c}{'*' if git_d else ''}", style="bold white")
+    body.append("  SHA256 ", style="dim")
+    body.append(sha, style="bright_cyan")
+    body.append("  隔离 ", style="dim")
+    body.append(iso_txt, style=iso_style)
+    body.append("  端口 ", style="dim")
+    body.append(f":{net.get('listen_port', 8081)}→:{net.get('backend_port', 8083)}", style="bright_green")
+    body.append("\n模型 ", style="dim")
+    body.append(str(mdl.get("name") or mdl.get("local_model_id") or "-"), style="bold white")
+    body.append(f"  [{meta.get('model_family', '-')}]  ctx={int(mdl.get('max_context', 0)) // 1024}K", style="cyan")
+
+    con.print(Panel(body, title=title, box=box.ROUNDED, border_style="bright_cyan", padding=(0, 1)))
+
+    # 硬件与算力状态条（无显卡时静默省略 GPU 段）
+    hw_parts = []
+    if hw.get("vram_gb", 0) > 0:
+        ratio = max(0.0, min(1.0, hw["vram_used_gb"] / hw["vram_gb"]))
+        bw = 16
+        fill = int(round(ratio * bw))
+        bar_col = "bright_green" if ratio < 0.72 else ("yellow" if ratio < 0.90 else "bright_red")
+        t_txt = f"  {hw['gpu_temp_c']}°C" if hw.get("gpu_temp_c") is not None else ""
+        hw_line = Text()
+        hw_line.append("🎮 ", style="bold")
+        hw_line.append(f"{hw['gpu_name']}  ", style="bold white")
+        hw_line.append("█" * fill, style=bar_col)
+        hw_line.append("░" * (bw - fill), style="dim")
+        hw_line.append(f" {hw['vram_used_gb']:.1f}/{hw['vram_gb']:.1f} GB{t_txt}", style="bright_cyan")
+        hw_parts.append(hw_line)
+    if hw.get("ram_gb", 0) > 0:
+        r_used = max(0.0, hw["ram_gb"] - hw["ram_avail_gb"])
+        r_line = Text()
+        r_line.append("🧠 内存 ", style="dim")
+        r_line.append(f"可用 {hw['ram_avail_gb']:.1f} / 总计 {hw['ram_gb']:.1f} GB (已用 {r_used:.1f} GB)", style="white")
+        if hw.get("cpu_threads"):
+            r_line.append(f"   CPU {hw['cpu_threads']}T", style="dim")
+        if hw.get("engine_ver") and hw["engine_ver"] != "-":
+            r_line.append(f"   引擎 v{hw['engine_ver']}", style="dim")
+        hw_parts.append(r_line)
+    if hw_parts:
+        joined = Text("\n").join(hw_parts)
+        con.print(Panel(joined, title="[bold bright_green]硬件与算力状态[/]", box=box.ROUNDED, border_style="green", padding=(0, 1)))
+
+    # 服务与侧挂状态矩阵表（单层极简框线，避免双层边框）
+    tbl = Table(box=box.SIMPLE_HEAD, header_style="bold bright_cyan", expand=True, padding=(0, 1))
+    tbl.add_column("类别", width=6)
+    tbl.add_column("服务", min_width=14)
+    tbl.add_column("端点 / 模式", min_width=22)
+    tbl.add_column("状态", min_width=12)
+    for cat, name, ep, ok, label in rows:
+        st_txt = f"[bright_green]🟢 {label}[/]" if ok else f"[dim]⚪ {label}[/]"
+        tbl.add_row(cat, name, ep, st_txt)
+    con.print(Panel(tbl, title="[bold cyan]服务与侧挂状态矩阵[/]", box=box.ROUNDED, border_style="blue", padding=(0, 1)))
+
+
+def _render_banner_ansi(node_cfg, hw, rows):
+    w = _box_w()
+    net = node_cfg.get("network") or {}
+    mdl = node_cfg.get("model") or {}
+    meta = node_cfg.get("_meta") or {}
+    sha = cm.compute_core_sha256(BASE_DIR)
+    git_c, git_d = cm.get_git_info(BASE_DIR)
+    role = str(node_cfg.get("node_role") or "follower").upper()
+    iso_ok, iso_txt = _cluster_badge_info(node_cfg)
+    disp = str(node_cfg.get("display_name") or node_cfg.get("node_id") or "node")
+
+    print(_box_top(_c(C_TITLE, f"⚡ STRATA UNIFIED STACK · {disp} [{role}]"), w=w))
+    print(_box_row(f"Git {_c(C_VAL, f'{git_c}{chr(42) if git_d else chr(0)}'.rstrip(chr(0)))}   SHA256 {_c(C_TITLE, sha)}   隔离 {_c(C_OK if iso_ok else C_WARN, iso_txt)}", w=w))
+    print(_box_row(f"模型 {_c(C_VAL, mdl.get('name', '-'))} [{meta.get('model_family', '-')}] ctx={int(mdl.get('max_context', 0)) // 1024}K   端口 :{net.get('listen_port', 8081)} → :{net.get('backend_port', 8083)}", w=w))
+    if hw.get("vram_gb", 0) > 0:
+        t_txt = f"  {hw['gpu_temp_c']}°C" if hw.get("gpu_temp_c") is not None else ""
+        print(_box_row(f"GPU {_c(C_VAL, hw['gpu_name'])}  {_bar(hw['vram_used_gb'], hw['vram_gb'])}{t_txt}", w=w))
+    if hw.get("ram_gb", 0) > 0:
+        print(_box_row(f"内存 可用 {hw['ram_avail_gb']:.1f} / {hw['ram_gb']:.1f} GB   CPU {hw['cpu_threads']}T   引擎 v{hw['engine_ver']}", w=w))
+    print(_box_top(_c(C_KEY, "服务与侧挂状态矩阵"), w=w, bdr=C_DIM))
+    for cat, name, ep, ok, label in rows:
+        st = _c(C_OK, f"🟢 {label}") if ok else _c(C_MUTED, f"⚪ {label}")
+        print(_box_row(f"{_pad(cat, 6)} {_pad(name, 18)} {_pad(ep, 26)} {st}", w=w, bdr=C_DIM))
+    print(_box_bot(w=w, bdr=C_DIM), flush=True)
+
+
+def _render_banner_minimal(node_cfg, hw, rows):
+    net = node_cfg.get("network") or {}
+    mdl = node_cfg.get("model") or {}
+    sha = cm.compute_core_sha256(BASE_DIR)
+    git_c, git_d = cm.get_git_info(BASE_DIR)
+    role = str(node_cfg.get("node_role") or "follower").upper()
+    _, iso_txt = _cluster_badge_info(node_cfg)
+    print(f"=== STRATA UNIFIED STACK | {node_cfg.get('display_name') or node_cfg.get('node_id')} [{role}] ===")
+    print(f"Git: {git_c}{'*' if git_d else ''} | SHA256: {sha} | 隔离: {iso_txt}")
+    print(f"模型: {mdl.get('name', '-')} (ctx={int(mdl.get('max_context', 0)) // 1024}K) | 端口: :{net.get('listen_port', 8081)} -> :{net.get('backend_port', 8083)}")
+    if hw.get("vram_gb", 0) > 0:
+        t_txt = f" {hw['gpu_temp_c']}C" if hw.get("gpu_temp_c") is not None else ""
+        print(f"GPU: {hw['gpu_name']} {hw['vram_used_gb']:.1f}/{hw['vram_gb']:.1f} GB{t_txt}")
+    if hw.get("ram_gb", 0) > 0:
+        print(f"RAM: 可用 {hw['ram_avail_gb']:.1f}/{hw['ram_gb']:.1f} GB | CPU {hw['cpu_threads']}T")
+    for cat, name, ep, ok, label in rows:
+        print(f"  [{cat}] {name} | {ep} | {'ON' if ok else 'OFF'} ({label})")
+
+
+def render_dashboard_banner(node_cfg, hw, theme_mode="auto", force_preview=False):
+    rows = collect_service_matrix(node_cfg)
+    if theme_mode == "rich":
+        try:
+            _render_banner_rich(node_cfg, hw, rows, force_preview=force_preview)
+            return
+        except Exception:
+            pass
+    if theme_mode == "ansi":
+        _render_banner_ansi(node_cfg, hw, rows)
+    else:
+        _render_banner_minimal(node_cfg, hw, rows)
+
+
+def render_profile_cards(node_cfg, profiles, theme_mode="auto", force_preview=False):
+    """当 engine_profiles >= 2 时渲染带边框编号卡片。"""
+    if len(profiles) < 2:
+        return
+    if theme_mode == "rich":
+        try:
+            from rich.columns import Columns
+            from rich.panel import Panel
+            from rich.text import Text
+            con = _make_rich_console(force_preview)
+            cards = []
+            for idx, p in enumerate(profiles, 1):
+                ctx_v = int(p.get("max_context") or (p.get("model") or {}).get("max_context") or (node_cfg.get("model") or {}).get("max_context") or 0)
+                ctx_tag = f"{ctx_v // 1024}K" if ctx_v > 0 else "-"
+                mode_tag = str((p.get("engine") or {}).get("mode") or (node_cfg.get("engine") or {}).get("mode") or "strata")
+                mid = str(p.get("local_model_id") or p.get("name") or p.get("id"))
+                summary = _extract_profile_summary(p, node_cfg)
+                star = " ★ 默认" if idx == 1 else ""
+                bdr = "bright_green" if idx == 1 else "bright_cyan"
+                txt = Text()
+                txt.append(f"[{idx}]{star}\n", style="bold bright_green" if idx == 1 else "bold bright_cyan")
+                txt.append(f"{mid}\n", style="bold white")
+                txt.append(f"上下文: {ctx_tag}  |  模式: {mode_tag}\n", style="cyan")
+                txt.append(summary, style="dim")
+                cards.append(Panel(txt, border_style=bdr, padding=(0, 1)))
+            con.print(Panel(Columns(cards, equal=True, expand=True), title="[bold bright_cyan]多模型档案选择[/]", border_style="cyan", padding=(0, 1)))
+            return
+        except Exception:
+            pass
+    if theme_mode == "ansi":
+        w = _box_w()
+        print(_box_top(_c(C_TITLE, "多模型档案选择"), w=w, bdr=C_BORDER))
+        for idx, p in enumerate(profiles, 1):
+            ctx_v = int(p.get("max_context") or (p.get("model") or {}).get("max_context") or (node_cfg.get("model") or {}).get("max_context") or 0)
+            ctx_tag = f"{ctx_v // 1024}K" if ctx_v > 0 else "-"
+            mid = str(p.get("local_model_id") or p.get("name") or p.get("id"))
+            summary = _extract_profile_summary(p, node_cfg)
+            star = _c(C_OK, " ★ 默认") if idx == 1 else ""
+            print(_box_row(f"{_c(C_TITLE, f'[{idx}]')}{star}  {_c(C_VAL, mid)}  ({ctx_tag})  {_c(C_MUTED, summary)}", w=w))
+        print(_box_bot(w=w), flush=True)
+    else:
+        print("多模型档案:")
+        for idx, p in enumerate(profiles, 1):
+            ctx_v = int(p.get("max_context") or (p.get("model") or {}).get("max_context") or (node_cfg.get("model") or {}).get("max_context") or 0)
+            ctx_tag = f"{ctx_v // 1024}K" if ctx_v > 0 else "-"
+            mid = str(p.get("local_model_id") or p.get("name") or p.get("id"))
+            summary = _extract_profile_summary(p, node_cfg)
+            print(f"  [{idx}]{' *默认' if idx == 1 else ''} {mid} ({ctx_tag}) - {summary}")
+
+
+def _prompt_with_timeout(prompt_text, timeout_s=0):
+    if timeout_s > 0 and os.name == "nt" and hasattr(sys.stdin, "isatty") and sys.stdin.isatty():
+        try:
+            import msvcrt
+            buf = []
+            deadline = time.monotonic() + timeout_s
+            last_sec = -1
+            while True:
+                rem = max(0, int(round(deadline - time.monotonic())))
+                if rem != last_sec:
+                    sys.stdout.write(f"\r{prompt_text} ({rem}s 后默认 1): {''.join(buf)}")
+                    sys.stdout.flush()
+                    last_sec = rem
+                if msvcrt.kbhit():
+                    ch = msvcrt.getwch()
+                    if ch in ("\r", "\n"):
+                        print()
+                        return "".join(buf).strip()
+                    if ch == "\b":
+                        if buf:
+                            buf.pop()
+                    elif ch in ("\x03", "\x1b"):
+                        print()
+                        return "q"
+                    else:
+                        buf.append(ch)
+                    sys.stdout.write(f"\r{prompt_text} ({rem}s 后默认 1): {''.join(buf)} ")
+                    sys.stdout.flush()
+                if time.monotonic() >= deadline:
+                    print()
+                    return "".join(buf).strip()
+                time.sleep(0.08)
+        except Exception:
+            pass
+    try:
+        return input(f"{prompt_text}: ").strip()
+    except EOFError:
+        return ""
+
+
+def log_stage(tag, msg, level="ok", theme_mode=None):
+    ts = time.strftime("%H:%M:%S")
+    mode = theme_mode or ("ansi" if _ANSI else "minimal")
+    if mode == "rich":
+        try:
+            col = {"ok": "bright_green", "warn": "yellow", "err": "bright_red", "info": "bright_cyan"}.get(level, "white")
+            _make_rich_console(False).print(f"[dim][{ts}][/] [{col}][{tag}][/] {msg}")
+            return
+        except Exception:
+            pass
+    if mode == "ansi":
+        col = {"ok": C_OK, "warn": C_WARN, "err": C_ERR, "info": C_TITLE}.get(level, C_VAL)
+        print(f"{_c(C_MUTED, f'[{ts}]')} {_c(col, f'[{tag}]')} {msg}", flush=True)
+    else:
+        print(f"[{ts}] [{tag}] {msg}", flush=True)
+
+
+def render_ready_summary(node_cfg, tray_msg, theme_mode="auto", force_preview=False):
+    net = node_cfg.get("network") or {}
+    gw_port = int(net.get("listen_port", 8081))
+    dash_url = f"http://127.0.0.1:{gw_port}/dashboard"
+    api_url = f"http://127.0.0.1:{gw_port}/v1"
+    if theme_mode == "rich":
+        try:
+            from rich.panel import Panel
+            from rich.text import Text
+            t = Text()
+            t.append("🌐 监控大屏  ", style="bright_cyan")
+            t.append(f"{dash_url}\n", style="bold underline white")
+            t.append("🔌 OpenAI API ", style="bright_green")
+            t.append(f"{api_url}\n", style="bold white")
+            t.append("💡 托盘提示  ", style="yellow")
+            t.append(f"{tray_msg}   (按 Ctrl+C 安全停止全部服务)", style="dim")
+            _make_rich_console(force_preview).print(Panel(t, title="[bold bright_green]✅ 服务就绪[/]", border_style="bright_green", padding=(0, 1)))
+            return
+        except Exception:
+            pass
+    if theme_mode == "ansi":
+        w = _box_w()
+        print(_box_top(_c(C_OK, "✅ 服务就绪"), w=w, bdr=C_OK))
+        print(_box_row(f"🌐 监控大屏   {_link(dash_url)}", w=w, bdr=C_OK))
+        print(_box_row(f"🔌 OpenAI API {_c(C_VAL, api_url)}", w=w, bdr=C_OK))
+        print(_box_row(f"💡 托盘提示   {tray_msg} (按 Ctrl+C 安全停止)", w=w, bdr=C_OK))
+        print(_box_bot(w=w, bdr=C_OK), flush=True)
+    else:
+        print(f"=== 服务就绪 ===\n监控大屏: {dash_url}\nOpenAI API: {api_url}\n托盘提示: {tray_msg} (按 Ctrl+C 安全停止)", flush=True)
+
+
+def select_engine_profile(node_cfg, selector="", interactive=True, theme_mode="auto", timeout_s=0, force_preview=False):
+    """选择要启动的模型档案（--profile 优先，其次高亮卡片+倒计时菜单，q 退出返回 None）。"""
     profiles = get_engine_profiles(node_cfg)
     if not profiles:
         return node_cfg
@@ -245,19 +667,13 @@ def select_engine_profile(node_cfg, selector="", interactive=True):
             cand = " ".join(str(p.get(k) or "") for k in ("id", "name", "local_model_id")).lower()
             if low == str(p.get("id") or "").lower() or low in cand:
                 return apply_engine_profile(node_cfg, p)
-        print(f"  {_c(C_WARN, '▲')} 未匹配到档案 '{sel}'，回退默认第 1 项。", flush=True)
+        log_stage("提示", f"未匹配到档案 '{sel}'，回退默认第 1 项。", "warn", theme_mode)
         return apply_engine_profile(node_cfg, profiles[0])
     if len(profiles) > 1 and interactive and hasattr(sys.stdin, "isatty") and sys.stdin.isatty():
-        print(f"\n  {_c(C_TITLE, '请选择要启动的模型档案:')}")
-        for idx, p in enumerate(profiles, 1):
-            ctx_v = int(p.get("max_context") or (p.get("model") or {}).get("max_context") or (node_cfg.get("model") or {}).get("max_context") or 0)
-            ctx_tag = f" ({ctx_v // 1024}K)" if ctx_v > 0 else ""
-            mode_tag = str((p.get("engine") or {}).get("mode") or (node_cfg.get("engine") or {}).get("mode") or "strata")
-            print(f"    [{idx}] {p.get('name') or p.get('id')}{ctx_tag}  [{mode_tag}]")
-        try:
-            ans = input(f"  输入编号 (默认 1): ").strip()
-        except EOFError:
-            ans = ""
+        render_profile_cards(node_cfg, profiles, theme_mode=theme_mode, force_preview=force_preview)
+        ans = _prompt_with_timeout("直接回车默认启动第 1 套，输入编号切换，q 退出", timeout_s=timeout_s)
+        if ans.lower() == "q":
+            return None
         if ans.isdigit() and 1 <= int(ans) <= len(profiles):
             return apply_engine_profile(node_cfg, profiles[int(ans) - 1])
     return apply_engine_profile(node_cfg, profiles[0])
@@ -803,33 +1219,23 @@ class StrataTrayManager:
         return "已激活（绿灯=运行中 · 青灯=待机 · 红灯=离线）"
 
 
-def print_banner(node_cfg, hw, tray_msg):
-    w = _box_w()
-    net = node_cfg.get("network") or {}
-    mdl = node_cfg.get("model") or {}
-    meta = node_cfg.get("_meta") or {}
-    sha = cm.compute_core_sha256(BASE_DIR)
-    git_c, git_d = cm.get_git_info(BASE_DIR)
-    print(_box_top(_c(C_TITLE, f"Strata 统一标准推理栈 · {node_cfg.get('display_name') or node_cfg.get('node_id')}"), w=w))
-    print(_box_row(f"{_pad(_c(C_KEY, '节点 / 角色'), 14)} {_c(C_VAL, node_cfg.get('node_id', '-'))} ({node_cfg.get('node_role', '-')})   Git: {git_c}{'*' if git_d else ''}   SHA256: {sha}", w=w))
-    print(_box_row(f"{_pad(_c(C_KEY, '模型 / 画像'), 14)} {_c(C_VAL, mdl.get('name', '-'))}  [{meta.get('model_family', '-')}]  ctx={int(mdl.get('max_context', 0)) // 1024}K", w=w))
-    print(_box_row(f"{_pad(_c(C_KEY, '端口 / 协议'), 14)} 网关 :{net.get('listen_port', 8081)} → 引擎 :{net.get('backend_port', 8083)}  |  翻译开关: {meta.get('protocol_translate')}", w=w))
-    print(_box_row(f"{_pad(_c(C_KEY, 'GPU 显存'), 14)} {hw['gpu_name']}  {_bar(hw['vram_used_gb'], hw['vram_gb'])}", w=w))
-    if hw["ram_gb"] > 0:
-        print(_box_row(f"{_pad(_c(C_KEY, '系统内存'), 14)} {_bar(hw['ram_gb'] - hw['ram_avail_gb'], hw['ram_gb'])}  CPU {hw['cpu_threads']}T  引擎 v{hw['engine_ver']}", w=w))
-    print(_box_row(f"{_pad(_c(C_KEY, '托盘状态'), 14)} {tray_msg}", w=w))
-    print(_box_bot(w=w), flush=True)
+def print_banner(node_cfg, hw, tray_msg, theme_mode=None, force_preview=False):
+    mode = theme_mode or _resolve_ui_settings(node_cfg, force_preview=force_preview)[0]
+    render_dashboard_banner(node_cfg, hw, theme_mode=mode, force_preview=force_preview)
+    if tray_msg:
+        log_stage("托盘", tray_msg, "info", mode)
 
 
-def start_gateway(node_cfg):
+def start_gateway(node_cfg, theme_mode=None):
     net = node_cfg.get("network") or {}
     port = int(net.get("listen_port", 8081))
     target = int(net.get("backend_port", 8083))
     host = str(net.get("listen_host", "0.0.0.0"))
     if is_port_open(port):
         ok, _ = probe_json(f"http://127.0.0.1:{port}/health", timeout=0.8)
-        print(f"  {_c(C_OK if ok else C_WARN, '✔' if ok else '▲')} 网关 :{port} {'已在运行中' if ok else '端口已被占用'}  {_link(f'http://127.0.0.1:{port}/dashboard')}", flush=True)
+        log_stage("网关", f":{port} {'已在运行中，直接挂载' if ok else '端口已被占用'}", "ok" if ok else "warn", theme_mode)
         return None
+    log_stage("网关", f"正在启动统一网关 :{port} → :{target} ...", "info", theme_mode)
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     proc = subprocess.Popen(
         [sys.executable, GATEWAY_PY, "--host", host, "--listen", str(port), "--target", str(target)],
@@ -838,13 +1244,13 @@ def start_gateway(node_cfg):
     g_child_procs.append(proc)
     for _ in range(45):
         if is_port_open(port):
-            print(f"  {_c(C_OK, '✔')} 统一网关 :{port} 已就绪 (PID={proc.pid})  {_link(f'http://127.0.0.1:{port}/dashboard')}", flush=True)
+            log_stage("就绪", f"统一网关 :{port} 已就绪 (PID={proc.pid})", "ok", theme_mode)
             return proc
         if proc.poll() is not None:
-            print(f"  {_c(C_ERR, '✖')} 统一网关 :{port} 异常退出 code={proc.returncode}", flush=True)
+            log_stage("错误", f"统一网关 :{port} 异常退出 code={proc.returncode}", "err", theme_mode)
             return proc
         time.sleep(0.2)
-    print(f"  {_c(C_WARN, '▲')} 统一网关 :{port} 启动超时，请检查 logs/8081_gateway_*.log", flush=True)
+    log_stage("网关", f":{port} 启动超时，请检查 logs/{port}_gateway_*.log", "warn", theme_mode)
     return proc
 
 
@@ -865,19 +1271,20 @@ def _wait_backend_ready(port, ready_paths=None, timeout_s=120, proc=None):
     return "timeout"
 
 
-def start_backend(node_cfg, cfg_path=None, mock=False, ctx_override=0):
+def start_backend(node_cfg, cfg_path=None, mock=False, ctx_override=0, theme_mode=None):
     net = node_cfg.get("network") or {}
     port = int(net.get("backend_port", 8083))
     if is_port_open(port):
-        print(f"  {_c(C_OK, '✔')} 推理引擎 :{port} 已在运行中", flush=True)
+        log_stage("引擎", f"推理引擎 :{port} 已在运行中，直接挂载", "ok", theme_mode)
         return None
     spec = build_engine_command_and_config(node_cfg, ctx_override=ctx_override, mock=mock, write_files=True)
     if spec["mode"] == "strata" and spec["server_py"] and not os.path.isfile(spec["server_py"]):
-        print(f"  {_c(C_WARN, '▲')} 未找到引擎服务入口 {spec['server_py']}，跳过自动拉起引擎", flush=True)
+        log_stage("引擎", f"未找到引擎服务入口 {spec['server_py']}，跳过自动拉起", "warn", theme_mode)
         return None
     if not spec["cmd"]:
-        print(f"  {_c(C_WARN, '▲')} engine.mode={spec['mode']} 未配置启动命令 cmd，跳过自动拉起引擎", flush=True)
+        log_stage("引擎", f"engine.mode={spec['mode']} 未配置启动命令 cmd，跳过自动拉起", "warn", theme_mode)
         return None
+    log_stage("引擎", f"正在启动 [{spec['mode']}] :{port} ...", "info", theme_mode)
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     proc = subprocess.Popen(
         spec["cmd"], cwd=spec["cwd"], env=spec["env"],
@@ -889,11 +1296,11 @@ def start_backend(node_cfg, cfg_path=None, mock=False, ctx_override=0):
     g_log_forwarders.append(fwd)
     state = _wait_backend_ready(port, ready_paths=spec["ready_paths"], timeout_s=spec["ready_timeout_s"], proc=proc)
     if state == "ready":
-        print(f"  {_c(C_OK, '✔')} 推理引擎 [{spec['mode']}] :{port} 已就绪 (PID={proc.pid})", flush=True)
+        log_stage("就绪", f"推理引擎 [{spec['mode']}] :{port} 已就绪 (PID={proc.pid})", "ok", theme_mode)
     elif state == "exited":
-        print(f"  {_c(C_ERR, '✖')} 推理引擎 [{spec['mode']}] :{port} 退出 code={proc.returncode} ({fwd.last_line()})", flush=True)
+        log_stage("错误", f"推理引擎 [{spec['mode']}] :{port} 退出 code={proc.returncode} ({fwd.last_line()})", "err", theme_mode)
     else:
-        print(f"  {_c(C_WARN, '▲')} 推理引擎 [{spec['mode']}] :{port} 仍在装载模型，请稍后查看大屏或日志", flush=True)
+        log_stage("引擎", f"[{spec['mode']}] :{port} 仍在装载模型，请稍后查看大屏或日志", "warn", theme_mode)
     return proc
 
 
@@ -906,16 +1313,34 @@ def main():
     ap.add_argument("--open-browser", action="store_true", help="启动后自动打开监控大屏")
     ap.add_argument("--ctx", type=int, default=0, help="临时覆盖上下文长度")
     ap.add_argument("--profile", default="", help="按编号/ID/关键字选择 engine_profiles 中的模型档案")
+    ap.add_argument("--preview-ui", action="store_true", help="仅只读预览启动器 TUI 界面后直接退出（不启停任何服务）")
     args = ap.parse_args()
 
-    if not args.gateway_only and not args.tray_only:
-        node_cfg = select_engine_profile(node_cfg, selector=args.profile, interactive=True)
-
+    theme_mode, auto_timeout = _resolve_ui_settings(node_cfg, force_preview=args.preview_ui)
     control_dir = _resolve_path((node_cfg.get("engine") or {}).get("control_dir", "control"))
     hw = get_hardware_summary(control_dir)
+
+    if args.preview_ui:
+        profiles = get_engine_profiles(node_cfg)
+        preview_cfg = apply_engine_profile(node_cfg, profiles[0]) if profiles else node_cfg
+        render_dashboard_banner(preview_cfg, hw, theme_mode=theme_mode, force_preview=True)
+        render_profile_cards(preview_cfg, profiles, theme_mode=theme_mode, force_preview=True)
+        return
+
+    render_dashboard_banner(node_cfg, hw, theme_mode=theme_mode)
+    if not args.gateway_only and not args.tray_only:
+        chosen_cfg = select_engine_profile(
+            node_cfg, selector=args.profile, interactive=True,
+            theme_mode=theme_mode, timeout_s=auto_timeout,
+        )
+        if chosen_cfg is None:
+            log_stage("提示", "已取消启动。", "info", theme_mode)
+            return
+        node_cfg = chosen_cfg
+
     tray = StrataTrayManager(node_cfg)
     tray_msg = tray.start()
-    print_banner(node_cfg, hw, tray_msg)
+    log_stage("托盘", tray_msg, "info", theme_mode)
 
     if not args.tray_only:
         if not args.gateway_only:
@@ -923,21 +1348,24 @@ def main():
             eff_ctx = args.ctx or mdl.get("max_context", 131072)
             label = f"{mdl.get('name', 'mock')} (Mock)" if args.mock else (mdl.get("name") or mdl.get("local_model_id") or "local-model")
             write_active_backend(label, eff_ctx)
-            start_backend(node_cfg, mock=args.mock, ctx_override=args.ctx)
-        start_sidecars(node_cfg)
-        start_gateway(node_cfg)
+            start_backend(node_cfg, mock=args.mock, ctx_override=args.ctx, theme_mode=theme_mode)
+        sc_list = get_enabled_sidecars(node_cfg)
+        if sc_list:
+            log_stage("侧挂", f"正在检查/拉起 {len(sc_list)} 个侧挂服务...", "info", theme_mode)
+            start_sidecars(node_cfg)
+        start_gateway(node_cfg, theme_mode=theme_mode)
         if args.open_browser:
             webbrowser.open(f"http://127.0.0.1:{int((node_cfg.get('network') or {}).get('listen_port', 8081))}/dashboard")
 
     for fwd in g_log_forwarders:
         fwd.enable_passthrough()
 
-    print(f"  {_c(C_OK, '✔')} 启动流程完成。按 Ctrl+C 安全停止全部服务。", flush=True)
+    render_ready_summary(node_cfg, tray_msg, theme_mode=theme_mode)
     try:
         while True:
             time.sleep(1.0)
     except KeyboardInterrupt:
-        print(f"\n  {_c(C_WARN, '▲')} 收到退出信号，正在停止服务...", flush=True)
+        log_stage("提示", "收到退出信号，正在停止全部服务...", "warn", theme_mode)
         try:
             import stop_services
             stop_services.stop_all()

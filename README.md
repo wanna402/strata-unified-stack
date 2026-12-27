@@ -34,5 +34,6 @@
 - **多引擎启动器 (`engine.mode`)**：支持 `"strata"`（默认，向后兼容）、`"basalt"` 与 `"command"`；支持在 `engine_profiles` / `models` 中定义多模型档案（交互菜单或 `--profile <id>` 切换），并按 `runtime_config_path` + `config_payload` 原子写出运行时 JSON。
 - **可选侧挂服务 (`sidecars`)**：配置 `enabled: true`、`port`、`health_url`、`cmd`、`cwd`、`env`、`wait_ready_s` 后，`start_stack.bat` 自动挂载/拉起，托盘动态展示状态，`stop_stack.bat` 一并安全停止。
 - **JSON 熔断阈值 (`gateway.loop_breaker`)**：支持 `loop_warn`（默认 `3`）、`loop_block`（默认 `0`）、`text_loop_block`（默认跟随 `loop_block`）；优先级为 `环境变量 STRATA_LOOP_*` > `node.patch.json / node.local.json` > 默认值。
+- **终端界面与单机归档**：支持在 `config/node.patch.json` 中配置 `ui.theme`（`"auto"` / `"rich"` / `"ansi"` / `"minimal"`）与 `ui.auto_select_timeout_s`；运行 `python launcher.py --preview-ui` 可只读预览界面。单机调参历史与本地笔记可放入 `.gitignore` 屏蔽的 `local_archive/` 或 `local_notes/`。
 - **三层配置继承**：`model_profiles.json` → `config/node.local.json` → `config/node.patch.json`（JSON Deep Merge）。
 - **从节点安全同步**：`python tools/sync_node.py`；`node_role == "follower"` 严禁改动 Git 追踪文件，详见 [AGENTS.md](AGENTS.md)。

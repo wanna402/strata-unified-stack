@@ -128,6 +128,10 @@ DEFAULT_NODE_CONFIG = {
     },
     "engine_profiles": [],
     "sidecars": [],
+    "ui": {
+        "theme": "auto",
+        "auto_select_timeout_s": 0,
+    },
 }
 
 

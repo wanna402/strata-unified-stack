@@ -46,6 +46,10 @@ __pycache__/
 /*.miora
 /*.html
 
+# 单机历史调参记录、压测报告与本地笔记（每台机器独享，绝不同步）
+local_archive/
+local_notes/
+
 # 历史快照与大体积二进制/数据库
 *.bak_*
 bak-*
