@@ -1,0 +1,437 @@
+{
+  "schema_version": 1,
+  "default_fallback_reasoning": "generic_reasoning",
+  "default_fallback_chat": "generic_chat",
+  "virtual_profiles": {
+    "strata-fast": {
+      "label": "极速档",
+      "effort": "low",
+      "budget": 4096,
+      "temperature": 0.7,
+      "top_p": 0.8,
+      "presence_penalty": 0.3,
+      "enable_thinking": true,
+      "priority_hint": 0
+    },
+    "strata-code": {
+      "label": "编码档",
+      "effort": "high",
+      "budget": 16384,
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "presence_penalty": 0.3,
+      "enable_thinking": true,
+      "priority_hint": 1
+    },
+    "strata-deep": {
+      "label": "深度档",
+      "effort": "xhigh",
+      "budget": 32768,
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "presence_penalty": 0.3,
+      "enable_thinking": true,
+      "priority_hint": 1
+    },
+    "strata-nothink": {
+      "label": "直出档",
+      "effort": "off",
+      "budget": 0,
+      "temperature": 0.7,
+      "top_p": 0.8,
+      "presence_penalty": 1.5,
+      "enable_thinking": false,
+      "priority_hint": 0
+    }
+  },
+  "profiles": {
+    "qwen4": {
+      "display_name": "Qwen4 家族",
+      "match_patterns": ["qwen4", "qwen-4", "qwen_4"],
+      "effort_levels": ["off", "low", "high", "xhigh"],
+      "effort_map": {
+        "none": "off",
+        "minimal": "low",
+        "medium": "high",
+        "max": "xhigh",
+        "extreme": "xhigh"
+      },
+      "preserve_thinking": true,
+      "capability_tags": ["reasoning", "tools", "code", "zh", "vision"],
+      "sampling_thinking": {
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 20,
+        "min_p": 0.0,
+        "presence_penalty": 0.3
+      },
+      "sampling_non_thinking": {
+        "temperature": 0.7,
+        "top_p": 0.8,
+        "top_k": 20,
+        "min_p": 0.0,
+        "presence_penalty": 1.5
+      },
+      "default_max_tokens": 24576,
+      "task_matrix": {
+        "coding":  {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 0.3, "reasoning_effort": "high",  "reasoning_budget_tokens": 16384, "max_tokens": 24576},
+        "math":    {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 0.3, "reasoning_effort": "xhigh", "reasoning_budget_tokens": 40960, "max_tokens": 24576},
+        "tools":   {"temperature": 0.7, "top_p": 0.80, "top_k": 20, "min_p": 0.0, "presence_penalty": 0.3, "reasoning_effort": "high",  "reasoning_budget_tokens": 6144,  "max_tokens": 16384},
+        "rag":     {"temperature": 0.7, "top_p": 0.80, "top_k": 20, "min_p": 0.0, "presence_penalty": 0.3, "reasoning_effort": "high",  "reasoning_budget_tokens": 8192,  "max_tokens": 16384},
+        "writing": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 0.3, "reasoning_effort": "high",  "reasoning_budget_tokens": 16384, "max_tokens": 24576},
+        "chat":    {"temperature": 0.7, "top_p": 0.80, "top_k": 20, "min_p": 0.0, "presence_penalty": 1.5, "reasoning_effort": "low",   "reasoning_budget_tokens": 4096,  "max_tokens": 8192}
+      },
+      "auto_spec": {
+        "math_algorithm":   {"effort": "xhigh", "budget": 40960, "temperature": 1.0,  "top_p": 0.95, "presence_penalty": 0.3},
+        "deep_engineering": {"effort": "xhigh", "budget": 32768, "temperature": 1.0,  "top_p": 0.95, "presence_penalty": 0.3},
+        "coding_standard":  {"effort": "high",  "budget": 16384, "temperature": 1.0,  "top_p": 0.95, "presence_penalty": 0.3},
+        "agent_tool_err":   {"effort": "high",  "budget": 16384, "temperature": 0.7,  "top_p": 0.85, "presence_penalty": 0.3},
+        "general_balanced": {"effort": "high",  "budget": 8192,  "temperature": 0.85, "top_p": 0.90, "presence_penalty": 0.3},
+        "agent_tool":       {"effort": "high",  "budget": 6144,  "temperature": 0.7,  "top_p": 0.80, "presence_penalty": 0.3},
+        "lightweight":      {"effort": "low",   "budget": 4096,  "temperature": 0.7,  "top_p": 0.80, "presence_penalty": 0.3},
+        "quick_reply":      {"effort": "low",   "budget": 3072,  "temperature": 0.7,  "top_p": 0.80, "presence_penalty": 0.3}
+      },
+      "virtual_overrides": {
+        "strata-fast":    {"effort": "low",   "budget": 4096},
+        "strata-code":    {"effort": "high",  "budget": 16384},
+        "strata-deep":    {"effort": "xhigh", "budget": 32768},
+        "strata-nothink": {"effort": "off",   "budget": 0, "enable_thinking": false}
+      }
+    },
+    "qwen3_8": {
+      "display_name": "Qwen3.8 家族",
+      "match_patterns": ["qwen3[._-]?8", "qwen-3\\.8"],
+      "effort_levels": ["off", "low", "medium", "high"],
+      "effort_map": {
+        "none": "off",
+        "minimal": "low",
+        "xhigh": "high",
+        "max": "high",
+        "extreme": "high"
+      },
+      "preserve_thinking": true,
+      "capability_tags": ["reasoning", "tools", "code", "zh"],
+      "sampling_thinking": {
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 20,
+        "min_p": 0.0,
+        "presence_penalty": 0.3
+      },
+      "sampling_non_thinking": {
+        "temperature": 0.7,
+        "top_p": 0.8,
+        "top_k": 20,
+        "min_p": 0.0,
+        "presence_penalty": 1.5
+      },
+      "default_max_tokens": 24576,
+      "task_matrix": {
+        "coding":  {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 0.3, "reasoning_effort": "medium", "reasoning_budget_tokens": 8192,  "max_tokens": 24576},
+        "math":    {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 0.3, "reasoning_effort": "high",   "reasoning_budget_tokens": 20480, "max_tokens": 24576},
+        "tools":   {"temperature": 0.7, "top_p": 0.80, "top_k": 20, "min_p": 0.0, "presence_penalty": 0.3, "reasoning_effort": "low",    "reasoning_budget_tokens": 4096,  "max_tokens": 16384},
+        "rag":     {"temperature": 0.7, "top_p": 0.80, "top_k": 20, "min_p": 0.0, "presence_penalty": 0.3, "reasoning_effort": "medium", "reasoning_budget_tokens": 6144,  "max_tokens": 16384},
+        "writing": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 0.3, "reasoning_effort": "high",   "reasoning_budget_tokens": 12288, "max_tokens": 24576},
+        "chat":    {"temperature": 0.7, "top_p": 0.80, "top_k": 20, "min_p": 0.0, "presence_penalty": 1.5, "reasoning_effort": "low",    "reasoning_budget_tokens": 2048,  "max_tokens": 8192}
+      },
+      "auto_spec": {
+        "math_algorithm":   {"effort": "high",   "budget": 20480, "temperature": 1.0,  "top_p": 0.95, "presence_penalty": 0.3},
+        "deep_engineering": {"effort": "high",   "budget": 16384, "temperature": 1.0,  "top_p": 0.95, "presence_penalty": 0.3},
+        "coding_standard":  {"effort": "medium", "budget": 8192,  "temperature": 1.0,  "top_p": 0.95, "presence_penalty": 0.3},
+        "agent_tool_err":   {"effort": "medium", "budget": 8192,  "temperature": 0.7,  "top_p": 0.85, "presence_penalty": 0.3},
+        "general_balanced": {"effort": "medium", "budget": 6144,  "temperature": 0.85, "top_p": 0.90, "presence_penalty": 0.3},
+        "agent_tool":       {"effort": "low",    "budget": 4096,  "temperature": 0.7,  "top_p": 0.80, "presence_penalty": 0.3},
+        "lightweight":      {"effort": "low",    "budget": 2048,  "temperature": 0.7,  "top_p": 0.80, "presence_penalty": 0.3},
+        "quick_reply":      {"effort": "low",    "budget": 2048,  "temperature": 0.7,  "top_p": 0.80, "presence_penalty": 0.3}
+      },
+      "virtual_overrides": {
+        "strata-fast":    {"effort": "low",    "budget": 2048},
+        "strata-code":    {"effort": "medium", "budget": 8192},
+        "strata-deep":    {"effort": "high",   "budget": 16384},
+        "strata-nothink": {"effort": "off",    "budget": 0, "enable_thinking": false}
+      }
+    },
+    "deepseek_v4": {
+      "display_name": "DeepSeek V4 家族",
+      "match_patterns": ["deepseek[._-]?v4", "deepseek[-_]?r", "deepseek"],
+      "effort_levels": ["off", "low", "medium", "high"],
+      "effort_map": {
+        "none": "off",
+        "minimal": "low",
+        "xhigh": "high",
+        "max": "high",
+        "extreme": "high"
+      },
+      "preserve_thinking": true,
+      "capability_tags": ["reasoning", "tools", "code", "zh"],
+      "sampling_thinking": {
+        "temperature": 0.6,
+        "top_p": 0.95,
+        "top_k": 40,
+        "min_p": 0.0,
+        "presence_penalty": 0.0
+      },
+      "sampling_non_thinking": {
+        "temperature": 0.7,
+        "top_p": 0.9,
+        "top_k": 40,
+        "min_p": 0.0,
+        "presence_penalty": 0.1
+      },
+      "default_max_tokens": 16384,
+      "task_matrix": {
+        "coding":  {"temperature": 0.6, "top_p": 0.95, "top_k": 40, "min_p": 0.0, "presence_penalty": 0.0, "reasoning_effort": "medium", "reasoning_budget_tokens": 12288, "max_tokens": 16384},
+        "math":    {"temperature": 0.6, "top_p": 0.95, "top_k": 40, "min_p": 0.0, "presence_penalty": 0.0, "reasoning_effort": "high",   "reasoning_budget_tokens": 24576, "max_tokens": 16384},
+        "tools":   {"temperature": 0.5, "top_p": 0.90, "top_k": 40, "min_p": 0.0, "presence_penalty": 0.0, "reasoning_effort": "medium", "reasoning_budget_tokens": 6144,  "max_tokens": 12288},
+        "rag":     {"temperature": 0.6, "top_p": 0.90, "top_k": 40, "min_p": 0.0, "presence_penalty": 0.0, "reasoning_effort": "medium", "reasoning_budget_tokens": 8192,  "max_tokens": 12288},
+        "writing": {"temperature": 0.8, "top_p": 0.95, "top_k": 40, "min_p": 0.0, "presence_penalty": 0.1, "reasoning_effort": "medium", "reasoning_budget_tokens": 8192,  "max_tokens": 16384},
+        "chat":    {"temperature": 0.7, "top_p": 0.90, "top_k": 40, "min_p": 0.0, "presence_penalty": 0.1, "reasoning_effort": "low",    "reasoning_budget_tokens": 3072,  "max_tokens": 8192}
+      },
+      "auto_spec": {
+        "math_algorithm":   {"effort": "high",   "budget": 24576, "temperature": 0.6, "top_p": 0.95, "presence_penalty": 0.0},
+        "deep_engineering": {"effort": "high",   "budget": 16384, "temperature": 0.6, "top_p": 0.95, "presence_penalty": 0.0},
+        "coding_standard":  {"effort": "medium", "budget": 12288, "temperature": 0.6, "top_p": 0.95, "presence_penalty": 0.0},
+        "agent_tool_err":   {"effort": "medium", "budget": 12288, "temperature": 0.5, "top_p": 0.90, "presence_penalty": 0.0},
+        "general_balanced": {"effort": "medium", "budget": 8192,  "temperature": 0.7, "top_p": 0.90, "presence_penalty": 0.0},
+        "agent_tool":       {"effort": "low",    "budget": 4096,  "temperature": 0.5, "top_p": 0.90, "presence_penalty": 0.0},
+        "lightweight":      {"effort": "low",    "budget": 3072,  "temperature": 0.7, "top_p": 0.90, "presence_penalty": 0.1},
+        "quick_reply":      {"effort": "low",    "budget": 2048,  "temperature": 0.7, "top_p": 0.90, "presence_penalty": 0.1}
+      }
+    },
+    "glm": {
+      "display_name": "GLM 家族",
+      "match_patterns": ["glm[-_]?[45]?", "chatglm", "zhipu"],
+      "effort_levels": ["off", "low", "medium", "high"],
+      "effort_map": {
+        "none": "off",
+        "minimal": "low",
+        "xhigh": "high",
+        "max": "high",
+        "extreme": "high"
+      },
+      "preserve_thinking": true,
+      "capability_tags": ["reasoning", "tools", "zh"],
+      "sampling_thinking": {
+        "temperature": 0.8,
+        "top_p": 0.95,
+        "top_k": 40,
+        "min_p": 0.0,
+        "presence_penalty": 0.1
+      },
+      "sampling_non_thinking": {
+        "temperature": 0.7,
+        "top_p": 0.85,
+        "top_k": 40,
+        "min_p": 0.0,
+        "presence_penalty": 0.2
+      },
+      "default_max_tokens": 16384,
+      "task_matrix": {
+        "coding":  {"temperature": 0.7, "top_p": 0.95, "top_k": 40, "min_p": 0.0, "presence_penalty": 0.1, "reasoning_effort": "high",   "reasoning_budget_tokens": 12288, "max_tokens": 16384},
+        "math":    {"temperature": 0.8, "top_p": 0.95, "top_k": 40, "min_p": 0.0, "presence_penalty": 0.1, "reasoning_effort": "high",   "reasoning_budget_tokens": 20480, "max_tokens": 16384},
+        "tools":   {"temperature": 0.6, "top_p": 0.85, "top_k": 40, "min_p": 0.0, "presence_penalty": 0.1, "reasoning_effort": "medium", "reasoning_budget_tokens": 6144,  "max_tokens": 12288},
+        "rag":     {"temperature": 0.6, "top_p": 0.85, "top_k": 40, "min_p": 0.0, "presence_penalty": 0.1, "reasoning_effort": "medium", "reasoning_budget_tokens": 6144,  "max_tokens": 12288},
+        "writing": {"temperature": 0.9, "top_p": 0.95, "top_k": 40, "min_p": 0.0, "presence_penalty": 0.2, "reasoning_effort": "medium", "reasoning_budget_tokens": 8192,  "max_tokens": 16384},
+        "chat":    {"temperature": 0.7, "top_p": 0.85, "top_k": 40, "min_p": 0.0, "presence_penalty": 0.2, "reasoning_effort": "low",    "reasoning_budget_tokens": 3072,  "max_tokens": 8192}
+      },
+      "auto_spec": {
+        "math_algorithm":   {"effort": "high",   "budget": 20480, "temperature": 0.8, "top_p": 0.95, "presence_penalty": 0.1},
+        "deep_engineering": {"effort": "high",   "budget": 16384, "temperature": 0.8, "top_p": 0.95, "presence_penalty": 0.1},
+        "coding_standard":  {"effort": "medium", "budget": 12288, "temperature": 0.7, "top_p": 0.95, "presence_penalty": 0.1},
+        "agent_tool_err":   {"effort": "medium", "budget": 8192,  "temperature": 0.6, "top_p": 0.85, "presence_penalty": 0.1},
+        "general_balanced": {"effort": "medium", "budget": 6144,  "temperature": 0.7, "top_p": 0.90, "presence_penalty": 0.1},
+        "agent_tool":       {"effort": "low",    "budget": 4096,  "temperature": 0.6, "top_p": 0.85, "presence_penalty": 0.1},
+        "lightweight":      {"effort": "low",    "budget": 3072,  "temperature": 0.7, "top_p": 0.85, "presence_penalty": 0.2},
+        "quick_reply":      {"effort": "low",    "budget": 2048,  "temperature": 0.7, "top_p": 0.85, "presence_penalty": 0.2}
+      }
+    },
+    "llama4": {
+      "display_name": "Llama 4 家族",
+      "match_patterns": ["llama[-_]?4", "llama"],
+      "effort_levels": ["off", "low", "medium", "high"],
+      "effort_map": {
+        "none": "off",
+        "minimal": "low",
+        "xhigh": "high",
+        "max": "high",
+        "extreme": "high"
+      },
+      "preserve_thinking": false,
+      "capability_tags": ["reasoning", "tools", "code", "vision"],
+      "sampling_thinking": {
+        "temperature": 0.6,
+        "top_p": 0.9,
+        "top_k": 40,
+        "min_p": 0.0,
+        "presence_penalty": 0.0
+      },
+      "sampling_non_thinking": {
+        "temperature": 0.6,
+        "top_p": 0.9,
+        "top_k": 40,
+        "min_p": 0.0,
+        "presence_penalty": 0.0
+      },
+      "default_max_tokens": 16384,
+      "task_matrix": {
+        "coding":  {"temperature": 0.5, "top_p": 0.9, "top_k": 40, "min_p": 0.0, "presence_penalty": 0.0, "reasoning_effort": "medium", "reasoning_budget_tokens": 8192,  "max_tokens": 16384},
+        "math":    {"temperature": 0.6, "top_p": 0.9, "top_k": 40, "min_p": 0.0, "presence_penalty": 0.0, "reasoning_effort": "high",   "reasoning_budget_tokens": 16384, "max_tokens": 16384},
+        "tools":   {"temperature": 0.4, "top_p": 0.9, "top_k": 40, "min_p": 0.0, "presence_penalty": 0.0, "reasoning_effort": "low",    "reasoning_budget_tokens": 4096,  "max_tokens": 8192},
+        "rag":     {"temperature": 0.5, "top_p": 0.9, "top_k": 40, "min_p": 0.0, "presence_penalty": 0.0, "reasoning_effort": "medium", "reasoning_budget_tokens": 6144,  "max_tokens": 12288},
+        "writing": {"temperature": 0.7, "top_p": 0.92, "top_k": 40, "min_p": 0.0, "presence_penalty": 0.1, "reasoning_effort": "medium", "reasoning_budget_tokens": 6144,  "max_tokens": 16384},
+        "chat":    {"temperature": 0.6, "top_p": 0.9, "top_k": 40, "min_p": 0.0, "presence_penalty": 0.0, "reasoning_effort": "low",    "reasoning_budget_tokens": 2048,  "max_tokens": 8192}
+      },
+      "auto_spec": {
+        "math_algorithm":   {"effort": "high",   "budget": 16384, "temperature": 0.6, "top_p": 0.90, "presence_penalty": 0.0},
+        "deep_engineering": {"effort": "high",   "budget": 12288, "temperature": 0.6, "top_p": 0.90, "presence_penalty": 0.0},
+        "coding_standard":  {"effort": "medium", "budget": 8192,  "temperature": 0.5, "top_p": 0.90, "presence_penalty": 0.0},
+        "agent_tool_err":   {"effort": "medium", "budget": 6144,  "temperature": 0.5, "top_p": 0.90, "presence_penalty": 0.0},
+        "general_balanced": {"effort": "medium", "budget": 4096,  "temperature": 0.6, "top_p": 0.90, "presence_penalty": 0.0},
+        "agent_tool":       {"effort": "low",    "budget": 3072,  "temperature": 0.4, "top_p": 0.90, "presence_penalty": 0.0},
+        "lightweight":      {"effort": "low",    "budget": 2048,  "temperature": 0.6, "top_p": 0.90, "presence_penalty": 0.0},
+        "quick_reply":      {"effort": "low",    "budget": 1024,  "temperature": 0.6, "top_p": 0.90, "presence_penalty": 0.0}
+      }
+    },
+    "gemma4": {
+      "display_name": "Gemma 4 家族",
+      "match_patterns": ["gemma[-_]?4", "gemma"],
+      "effort_levels": ["off", "low", "medium", "high"],
+      "effort_map": {
+        "none": "off",
+        "minimal": "low",
+        "xhigh": "high",
+        "max": "high",
+        "extreme": "high"
+      },
+      "preserve_thinking": true,
+      "capability_tags": ["reasoning", "tools", "vision"],
+      "sampling_thinking": {
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 64,
+        "min_p": 0.0,
+        "presence_penalty": 0.0
+      },
+      "sampling_non_thinking": {
+        "temperature": 0.7,
+        "top_p": 0.95,
+        "top_k": 64,
+        "min_p": 0.0,
+        "presence_penalty": 0.0
+      },
+      "default_max_tokens": 16384,
+      "task_matrix": {
+        "coding":  {"temperature": 1.0, "top_p": 0.95, "top_k": 64, "min_p": 0.0, "presence_penalty": 0.0, "reasoning_effort": "medium", "reasoning_budget_tokens": 8192,  "max_tokens": 16384},
+        "math":    {"temperature": 1.0, "top_p": 0.95, "top_k": 64, "min_p": 0.0, "presence_penalty": 0.0, "reasoning_effort": "high",   "reasoning_budget_tokens": 16384, "max_tokens": 16384},
+        "tools":   {"temperature": 0.7, "top_p": 0.95, "top_k": 64, "min_p": 0.0, "presence_penalty": 0.0, "reasoning_effort": "low",    "reasoning_budget_tokens": 4096,  "max_tokens": 8192},
+        "rag":     {"temperature": 0.7, "top_p": 0.95, "top_k": 64, "min_p": 0.0, "presence_penalty": 0.0, "reasoning_effort": "medium", "reasoning_budget_tokens": 6144,  "max_tokens": 12288},
+        "writing": {"temperature": 1.0, "top_p": 0.95, "top_k": 64, "min_p": 0.0, "presence_penalty": 0.1, "reasoning_effort": "medium", "reasoning_budget_tokens": 6144,  "max_tokens": 16384},
+        "chat":    {"temperature": 0.7, "top_p": 0.95, "top_k": 64, "min_p": 0.0, "presence_penalty": 0.0, "reasoning_effort": "low",    "reasoning_budget_tokens": 2048,  "max_tokens": 8192}
+      },
+      "auto_spec": {
+        "math_algorithm":   {"effort": "high",   "budget": 16384, "temperature": 1.0, "top_p": 0.95, "presence_penalty": 0.0},
+        "deep_engineering": {"effort": "high",   "budget": 12288, "temperature": 1.0, "top_p": 0.95, "presence_penalty": 0.0},
+        "coding_standard":  {"effort": "medium", "budget": 8192,  "temperature": 1.0, "top_p": 0.95, "presence_penalty": 0.0},
+        "agent_tool_err":   {"effort": "medium", "budget": 6144,  "temperature": 0.7, "top_p": 0.95, "presence_penalty": 0.0},
+        "general_balanced": {"effort": "medium", "budget": 4096,  "temperature": 0.8, "top_p": 0.95, "presence_penalty": 0.0},
+        "agent_tool":       {"effort": "low",    "budget": 3072,  "temperature": 0.7, "top_p": 0.95, "presence_penalty": 0.0},
+        "lightweight":      {"effort": "low",    "budget": 2048,  "temperature": 0.7, "top_p": 0.95, "presence_penalty": 0.0},
+        "quick_reply":      {"effort": "low",    "budget": 1024,  "temperature": 0.7, "top_p": 0.95, "presence_penalty": 0.0}
+      }
+    },
+    "generic_reasoning": {
+      "display_name": "通用推理回退画像",
+      "match_patterns": ["\\bo[134]\\b", "\\br1\\b", "reason", "thinking"],
+      "effort_levels": ["off", "low", "medium", "high"],
+      "effort_map": {
+        "none": "off",
+        "minimal": "low",
+        "xhigh": "high",
+        "max": "high",
+        "extreme": "high"
+      },
+      "preserve_thinking": true,
+      "capability_tags": ["reasoning", "tools"],
+      "sampling_thinking": {
+        "temperature": 0.7,
+        "top_p": 0.95,
+        "top_k": 20,
+        "min_p": 0.0,
+        "presence_penalty": 0.1
+      },
+      "sampling_non_thinking": {
+        "temperature": 0.7,
+        "top_p": 0.85,
+        "top_k": 20,
+        "min_p": 0.0,
+        "presence_penalty": 0.2
+      },
+      "default_max_tokens": 16384,
+      "task_matrix": {
+        "coding":  {"temperature": 0.7, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 0.1, "reasoning_effort": "high",   "reasoning_budget_tokens": 12288, "max_tokens": 16384},
+        "math":    {"temperature": 0.7, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 0.1, "reasoning_effort": "high",   "reasoning_budget_tokens": 20480, "max_tokens": 16384},
+        "tools":   {"temperature": 0.6, "top_p": 0.85, "top_k": 20, "min_p": 0.0, "presence_penalty": 0.1, "reasoning_effort": "medium", "reasoning_budget_tokens": 6144,  "max_tokens": 12288},
+        "rag":     {"temperature": 0.6, "top_p": 0.85, "top_k": 20, "min_p": 0.0, "presence_penalty": 0.1, "reasoning_effort": "medium", "reasoning_budget_tokens": 6144,  "max_tokens": 12288},
+        "writing": {"temperature": 0.8, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 0.1, "reasoning_effort": "medium", "reasoning_budget_tokens": 8192,  "max_tokens": 16384},
+        "chat":    {"temperature": 0.7, "top_p": 0.85, "top_k": 20, "min_p": 0.0, "presence_penalty": 0.2, "reasoning_effort": "low",    "reasoning_budget_tokens": 3072,  "max_tokens": 8192}
+      },
+      "auto_spec": {
+        "math_algorithm":   {"effort": "high",   "budget": 20480, "temperature": 0.7, "top_p": 0.95, "presence_penalty": 0.1},
+        "deep_engineering": {"effort": "high",   "budget": 16384, "temperature": 0.7, "top_p": 0.95, "presence_penalty": 0.1},
+        "coding_standard":  {"effort": "medium", "budget": 8192,  "temperature": 0.7, "top_p": 0.95, "presence_penalty": 0.1},
+        "agent_tool_err":   {"effort": "medium", "budget": 8192,  "temperature": 0.6, "top_p": 0.85, "presence_penalty": 0.1},
+        "general_balanced": {"effort": "medium", "budget": 6144,  "temperature": 0.7, "top_p": 0.90, "presence_penalty": 0.1},
+        "agent_tool":       {"effort": "low",    "budget": 4096,  "temperature": 0.6, "top_p": 0.85, "presence_penalty": 0.1},
+        "lightweight":      {"effort": "low",    "budget": 2048,  "temperature": 0.7, "top_p": 0.85, "presence_penalty": 0.2},
+        "quick_reply":      {"effort": "low",    "budget": 2048,  "temperature": 0.7, "top_p": 0.85, "presence_penalty": 0.2}
+      }
+    },
+    "generic_chat": {
+      "display_name": "通用对话回退画像",
+      "match_patterns": [".*"],
+      "effort_levels": ["off", "low", "medium", "high"],
+      "effort_map": {
+        "none": "off",
+        "minimal": "low",
+        "xhigh": "high",
+        "max": "high",
+        "extreme": "high"
+      },
+      "preserve_thinking": false,
+      "capability_tags": ["chat", "tools"],
+      "sampling_thinking": {
+        "temperature": 0.7,
+        "top_p": 0.9,
+        "top_k": 40,
+        "min_p": 0.0,
+        "presence_penalty": 0.1
+      },
+      "sampling_non_thinking": {
+        "temperature": 0.7,
+        "top_p": 0.9,
+        "top_k": 40,
+        "min_p": 0.0,
+        "presence_penalty": 0.2
+      },
+      "default_max_tokens": 8192,
+      "task_matrix": {
+        "coding":  {"temperature": 0.5, "top_p": 0.90, "top_k": 40, "min_p": 0.0, "presence_penalty": 0.0, "reasoning_effort": "medium", "reasoning_budget_tokens": 6144, "max_tokens": 8192},
+        "math":    {"temperature": 0.5, "top_p": 0.90, "top_k": 40, "min_p": 0.0, "presence_penalty": 0.0, "reasoning_effort": "high",   "reasoning_budget_tokens": 8192, "max_tokens": 8192},
+        "tools":   {"temperature": 0.4, "top_p": 0.85, "top_k": 40, "min_p": 0.0, "presence_penalty": 0.0, "reasoning_effort": "low",    "reasoning_budget_tokens": 2048, "max_tokens": 8192},
+        "rag":     {"temperature": 0.5, "top_p": 0.85, "top_k": 40, "min_p": 0.0, "presence_penalty": 0.0, "reasoning_effort": "low",    "reasoning_budget_tokens": 2048, "max_tokens": 8192},
+        "writing": {"temperature": 0.8, "top_p": 0.95, "top_k": 40, "min_p": 0.0, "presence_penalty": 0.2, "reasoning_effort": "low",    "reasoning_budget_tokens": 2048, "max_tokens": 8192},
+        "chat":    {"temperature": 0.7, "top_p": 0.90, "top_k": 40, "min_p": 0.0, "presence_penalty": 0.2, "reasoning_effort": "off",    "reasoning_budget_tokens": 0,    "max_tokens": 4096}
+      },
+      "auto_spec": {
+        "math_algorithm":   {"effort": "high",   "budget": 8192, "temperature": 0.5, "top_p": 0.90, "presence_penalty": 0.0},
+        "deep_engineering": {"effort": "medium", "budget": 6144, "temperature": 0.5, "top_p": 0.90, "presence_penalty": 0.0},
+        "coding_standard":  {"effort": "medium", "budget": 4096, "temperature": 0.5, "top_p": 0.90, "presence_penalty": 0.0},
+        "agent_tool_err":   {"effort": "low",    "budget": 3072, "temperature": 0.5, "top_p": 0.85, "presence_penalty": 0.0},
+        "general_balanced": {"effort": "low",    "budget": 2048, "temperature": 0.7, "top_p": 0.90, "presence_penalty": 0.1},
+        "agent_tool":       {"effort": "low",    "budget": 1024, "temperature": 0.4, "top_p": 0.85, "presence_penalty": 0.0},
+        "lightweight":      {"effort": "off",    "budget": 0,    "temperature": 0.7, "top_p": 0.90, "presence_penalty": 0.2},
+        "quick_reply":      {"effort": "off",    "budget": 0,    "temperature": 0.7, "top_p": 0.90, "presence_penalty": 0.2}
+      }
+    }
+  }
+}

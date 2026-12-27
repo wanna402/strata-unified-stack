@@ -1,0 +1,10 @@
+# 统一跨机换行符，避免 core_sha256 或 git diff 漂移
+* text=auto
+
+*.py   text eol=lf
+*.json text eol=lf
+*.md   text eol=lf
+*.txt  text eol=lf
+
+*.bat  text eol=crlf
+*.cmd  text eol=crlf

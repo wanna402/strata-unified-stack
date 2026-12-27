@@ -1,0 +1,3674 @@
+# -*- coding: utf-8 -*-
+"""
+Strata 统一核心网关 (gateway.py · 默认 :8081 -> 后端 :8083 · 纯标准库)
+- 三层配置继承：model_profiles.json -> config/node.local.json -> config/node.patch.json
+- 模型无关多维难度引擎 v8.0 + 会话粘性锁 + /think /nothink + 思考/输出解耦
+- P0/P1/P2 优先级 + P2 防饿死 + 同级 key_id 轮转防霸槽 + 补刀让路保序
+- 三协议全阶段保活心跳（Anthropic message_start 后发 event: ping）+ 断连 <=0.2s 秒摘除
+- 四路死循环检测（同参/同名/difflib 0.78 复读/Responses 循环）+ 软折叠与写盘 shell 豁免
+- 全量 count_tokens（含 tools/分级超时/10m 熔断+EMA）+ 两阶段 PR #19841 原子裁剪 + usage 回补
+- DeepSeek-V4.1-Flash 峰谷计费（CNY+USD）与速度统计 5s 防抖原子落盘
+- 全三协议多机反代（显式直通 / 忙碌溢出 / 超长救援 / X-Strata-Hop 防环路）
+"""
+
+import argparse
+import atexit
+import copy
+import datetime
+import difflib
+import hashlib
+import http.client
+import json
+import os
+import re
+import select
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from socketserver import ThreadingMixIn
+from urllib.parse import parse_qs, urlparse
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
+
+import cluster_mesh as cm
+from dashboard import render_dashboard_html
+
+if sys.platform == "win32":
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+LOGS_DIR = os.environ.get("STRATA_LOGS_DIR") or os.path.join(BASE_DIR, "logs")
+RUNTIME_DIR = os.environ.get("STRATA_RUNTIME_DIR") or os.path.join(BASE_DIR, "runtime")
+CONFIG_DIR = os.path.join(BASE_DIR, "config")
+os.makedirs(LOGS_DIR, exist_ok=True)
+os.makedirs(RUNTIME_DIR, exist_ok=True)
+
+_LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+LOCAL_HOSTS = {"127.0.0.1", "::1", "localhost", "::ffff:127.0.0.1"}
+
+# ============================================================
+#  1. 日志工具（单日单一文件累加）
+# ============================================================
+class DailyLogWriter:
+    def __init__(self, log_dir=LOGS_DIR):
+        self.log_dir = log_dir
+        self._lock = threading.Lock()
+        self._fps = {}
+
+    def write_line(self, role, msg, echo=True):
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        line = f"[{ts}] {msg}"
+        if echo:
+            try:
+                print(line, flush=True)
+            except Exception:
+                pass
+        day = time.strftime("%Y%m%d")
+        key = (role, day)
+        with self._lock:
+            fp = self._fps.get(key)
+            if fp is None:
+                for (r, d), old in list(self._fps.items()):
+                    if d != day:
+                        try:
+                            old.close()
+                        except Exception:
+                            pass
+                        self._fps.pop((r, d), None)
+                os.makedirs(self.log_dir, exist_ok=True)
+                fp = open(os.path.join(self.log_dir, f"8081_{role}_{day}.log"),
+                          "a", encoding="utf-8", errors="replace")
+                self._fps[key] = fp
+            try:
+                fp.write(line + "\n")
+                fp.flush()
+            except Exception:
+                pass
+
+
+LOG = DailyLogWriter()
+
+
+def _env_pos_float(name, default):
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return float(default)
+    try:
+        v = float(raw)
+        return v if v > 0 else float(default)
+    except ValueError:
+        return float(default)
+
+
+def _client_sock_eof(sock):
+    """非阻塞探测对端是否已关闭连接（FIN/RST）。"""
+    if sock is None:
+        return False
+    try:
+        r, _, _ = select.select([sock], [], [], 0)
+        if not r:
+            return False
+        return len(sock.recv(1, socket.MSG_PEEK)) == 0
+    except BlockingIOError:
+        return False
+    except (BrokenPipeError, ConnectionResetError, OSError, ValueError):
+        return True
+
+
+def _is_local_ip(ip):
+    s = str(ip or "").strip()
+    return s in LOCAL_HOSTS or s.startswith("127.")
+
+
+def _atomic_write_json(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.tmp.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+
+
+# ============================================================
+#  2. 可选插件按需加载（缺失静默跳过）
+# ============================================================
+class PluginHost:
+    def __init__(self, node_cfg, base_dir=BASE_DIR):
+        self.cfg = (node_cfg or {}).get("plugins") or {}
+        self.plugins_dir = os.path.join(base_dir, "plugins")
+        self.zcode_probe = None
+        self.zcode_translate_responses = None
+        self.hermes_is_chat = None
+        self.hermes_translate_system = None
+        self.hermes_tools_zh = {}
+        self.personal_memory = None
+        self._load_all()
+
+    def _load_all(self):
+        if not os.path.isdir(self.plugins_dir):
+            return
+        if self.plugins_dir not in sys.path:
+            sys.path.insert(0, self.plugins_dir)
+        if self.cfg.get("zcode_zh_map"):
+            try:
+                import zcode_zh_map as zm
+                self.zcode_probe = getattr(zm, "is_connectivity_probe", None)
+                self.zcode_translate_responses = getattr(zm, "translate_responses_body", None)
+            except Exception:
+                pass
+        if self.cfg.get("hermes_sys_zh_map"):
+            try:
+                import hermes_sys_zh_map as hm
+                self.hermes_is_chat = getattr(hm, "is_hermes_chat_body", None)
+                self.hermes_translate_system = getattr(hm, "translate_hermes_system_body", None)
+            except Exception:
+                pass
+        if self.cfg.get("hermes_tools_zh"):
+            p = os.path.join(self.plugins_dir, "hermes_tools_zh.json")
+            if os.path.isfile(p):
+                try:
+                    with open(p, "r", encoding="utf-8") as f:
+                        d = json.load(f)
+                    if isinstance(d, dict):
+                        self.hermes_tools_zh = d
+                except Exception:
+                    pass
+        if self.cfg.get("personal_memory"):
+            try:
+                import personal_memory as pm
+                self.personal_memory = pm
+            except Exception:
+                pass
+
+    def apply_hermes_tools(self, body):
+        if not self.hermes_tools_zh or not isinstance(body, dict):
+            return
+        tools = body.get("tools")
+        if not isinstance(tools, list):
+            return
+        for t in tools:
+            fn = t.get("function") if isinstance(t, dict) else None
+            if not isinstance(fn, dict):
+                continue
+            entry = self.hermes_tools_zh.get(fn.get("name") or "")
+            if isinstance(entry, dict) and isinstance(entry.get("description"), str):
+                fn["description"] = entry["description"]
+
+    def memory_context(self, query, max_chars=2000):
+        if not self.personal_memory or not query:
+            return ""
+        try:
+            if os.environ.get("GATEWAY_DYNAMIC_MEMORY") == "1":
+                ctx = self.personal_memory.get_relevant_context(query, max_items=2)
+            else:
+                ctx = self.personal_memory.get_doctrines_text()
+            return str(ctx)[:max_chars] if ctx else ""
+        except Exception:
+            return ""
+
+
+# ============================================================
+#  3. GPU 遥测、鉴权特征码与优先级
+# ============================================================
+class GPUTelemetry:
+    def __init__(self, interval=2.5):
+        self.interval = interval
+        self._lock = threading.Lock()
+        self._status = {
+            "available": False, "name": "未探测",
+            "vram_used_mb": 0, "vram_total_mb": 0,
+            "gpu_util": 0, "temp_c": 0, "power_w": 0,
+        }
+        self._stop = threading.Event()
+        self._thread = None
+
+    def start(self):
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._loop, daemon=True, name="gpu-telemetry")
+            self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+
+    def _probe_once(self):
+        try:
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            res = subprocess.run(
+                ["nvidia-smi", "--query-gpu=name,memory.used,memory.total,utilization.gpu,temperature.gpu,power.draw",
+                 "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, timeout=2.0, creationflags=flags,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                parts = [p.strip() for p in res.stdout.strip().splitlines()[0].split(",")]
+                if len(parts) >= 6:
+                    def _n(x):
+                        try:
+                            return int(float(x))
+                        except Exception:
+                            return 0
+                    with self._lock:
+                        self._status = {
+                            "available": True, "name": parts[0],
+                            "vram_used_mb": _n(parts[1]), "vram_total_mb": _n(parts[2]),
+                            "gpu_util": _n(parts[3]), "temp_c": _n(parts[4]), "power_w": _n(parts[5]),
+                        }
+        except Exception:
+            pass
+
+    def _loop(self):
+        while not self._stop.is_set():
+            self._probe_once()
+            self._stop.wait(self.interval)
+
+    def get_status(self):
+        with self._lock:
+            return dict(self._status)
+
+
+class KeyManager:
+    _UA_RULES = (
+        (re.compile(r"(?<![a-z0-9])claude[-_\s]?(?:code|cli)(?![a-z0-9])", re.I), "ClaudeCode(UA)"),
+        (re.compile(r"(?<![a-z0-9])claude[-_\s]?desktop(?![a-z0-9])|(?<![a-z0-9])claude(?:/|\s|$)", re.I), "Claude桌面(UA)"),
+        (re.compile(r"(?<![a-z0-9])codex(?![a-z0-9])", re.I), "Codex(UA)"),
+        (re.compile(r"(?<![a-z0-9])opencode(?![a-z0-9])", re.I), "OpenCode(UA)"),
+        (re.compile(r"(?<![a-z0-9])hermes(?![a-z0-9])", re.I), "Hermes(UA)"),
+        (re.compile(r"(?<![a-z0-9])(?:deepseek[-_\s]?harness|dsh)(?![a-z0-9])", re.I), "DSH(UA)"),
+        (re.compile(r"(?<![a-z0-9])trae(?![a-z0-9])", re.I), "TRAE(UA)"),
+        (re.compile(r"(?<![a-z0-9])zcode(?![a-z0-9])", re.I), "ZCode(UA)"),
+        (re.compile(r"(?<![a-z0-9])qwen[-_\s]?code(?![a-z0-9])", re.I), "QwenCode(UA)"),
+        (re.compile(r"(?<![a-z0-9])work[-_\s]?buddy(?![a-z0-9])", re.I), "WorkBuddy(UA)"),
+        (re.compile(r"(?<![a-z0-9])cline(?![a-z0-9])", re.I), "Cline(UA)"),
+        (re.compile(r"(?<![a-z0-9])cherry(?:[-_\s]?studio)?(?![a-z0-9])", re.I), "Cherry(UA)"),
+    )
+
+    def __init__(self, path=None):
+        self.path = path or os.path.join(CONFIG_DIR, "keys.local.json")
+        self._lock = threading.Lock()
+        self._mtime = -1.0
+        self._keys = {}
+        self.reload()
+
+    def reload(self):
+        try:
+            mt = os.path.getmtime(self.path) if os.path.isfile(self.path) else -1.0
+        except OSError:
+            mt = -1.0
+        with self._lock:
+            if mt == self._mtime:
+                return
+            data = {}
+            if mt >= 0:
+                try:
+                    with open(self.path, "r", encoding="utf-8-sig") as f:
+                        loaded = json.load(f)
+                    if isinstance(loaded, dict):
+                        data = {k: v for k, v in loaded.items() if k != "_comment" and isinstance(v, dict)}
+                except Exception:
+                    pass
+            self._keys = data
+            self._mtime = mt
+
+    @classmethod
+    def detect_client(cls, user_agent="", x_title="", referer="", session_hdr_name=""):
+        probe = " ".join(s for s in (user_agent, x_title, referer) if s)
+        for pat, label in cls._UA_RULES:
+            if probe and pat.search(probe):
+                return label
+        if "opencode" in (session_hdr_name or "").lower():
+            return "OpenCode(HDR)"
+        if "claude" in (session_hdr_name or "").lower():
+            return "ClaudeCode(HDR)"
+        return ""
+
+    def get_entry(self, key_id):
+        self.reload()
+        with self._lock:
+            if key_id in self._keys:
+                return dict(self._keys[key_id])
+            low = str(key_id or "").lower()
+            for k, v in self._keys.items():
+                if k.lower() == low:
+                    return dict(v)
+        return None
+
+    def get_quota(self, key_id, default_cny=1000.0, default_usd=150.0):
+        cfg = self.get_entry(key_id) or {}
+        q_cny = float(cfg.get("quota_cny", default_cny))
+        if cfg.get("quota_usd") is not None:
+            q_usd = float(cfg["quota_usd"])
+        elif cfg.get("quota_cny") is not None:
+            q_usd = round(q_cny * 0.15, 4)
+        else:
+            q_usd = float(default_usd)
+        return round(max(0.0, q_cny), 4), round(max(0.0, q_usd), 4)
+
+    def authenticate(self, headers, client_ip="", session_hdr_name=""):
+        self.reload()
+        token = (
+            (headers.get("x-api-key") or "").strip()
+            or (headers.get("api-key") or "").strip()
+            or re.sub(r"^Bearer\s+", "", (headers.get("Authorization") or ""), flags=re.I).strip()
+        )
+        is_local = _is_local_ip(client_ip)
+        ua_label = self.detect_client(
+            headers.get("User-Agent", ""),
+            headers.get("X-Title", ""),
+            headers.get("HTTP-Referer", ""),
+            session_hdr_name=session_hdr_name,
+        )
+        if not token:
+            if is_local:
+                return True, "local", ua_label or "本机默认通道"
+            return False, "", "缺少 API Key（局域网访问需携带有效 Key）"
+        entry = self.get_entry(token)
+        if entry and entry.get("enabled", True):
+            name = entry.get("name", token)
+            if is_local and (entry.get("detect_ua") or token in ("local", "demo")) and ua_label:
+                name = ua_label
+            return True, token, name
+        if is_local:
+            return True, token[:32], ua_label or token[:32]
+        return False, token[:32], "API Key 无效或未启用"
+
+
+def resolve_priority(key_id="", headers=None, model_name="", key_manager=None, virtual_profiles=None):
+    headers = headers or {}
+    hdr = str(headers.get("x-priority") or "").strip().lower()
+    if hdr in ("high", "p0", "0"):
+        return 0
+    if hdr in ("low", "p2", "2", "batch", "bg"):
+        return 2
+    if hdr in ("normal", "medium", "p1", "1"):
+        return 1
+    m_low = str(model_name or "").strip().lower()
+    vp = (virtual_profiles or {}).get(m_low)
+    if isinstance(vp, dict) and vp.get("priority_hint") in (0, 1, 2):
+        return int(vp["priority_hint"])
+    if key_manager is not None:
+        entry = key_manager.get_entry(key_id)
+        if entry and isinstance(entry.get("priority"), int) and not isinstance(entry.get("priority"), bool):
+            if entry["priority"] in (0, 1, 2):
+                return int(entry["priority"])
+    for part in os.environ.get("STRATA_PRIORITY_MAP", "").split(","):
+        if ":" not in part:
+            continue
+        k, v = part.rsplit(":", 1)
+        if k.strip().lower() == str(key_id or "").strip().lower():
+            try:
+                return max(0, min(2, int(v.strip())))
+            except ValueError:
+                pass
+    return 1
+
+
+# ============================================================
+#  4. 计费与纯净速度持久化追踪器（5s 防抖 + 原子落盘）
+# ============================================================
+PRICING_TABLE = {
+    "peak": {
+        "in_hit_m": 0.04, "in_miss_m": 2.00, "out_m": 8.00, "image_each": 0.0015,
+        "in_hit_m_usd": 0.006, "in_miss_m_usd": 0.30, "out_m_usd": 1.20, "image_each_usd": 0.0002,
+    },
+    "offpeak": {
+        "in_hit_m": 0.02, "in_miss_m": 1.00, "out_m": 4.00, "image_each": 0.00075,
+        "in_hit_m_usd": 0.003, "in_miss_m_usd": 0.15, "out_m_usd": 0.60, "image_each_usd": 0.0001,
+    },
+}
+
+
+class BillingTracker:
+    def __init__(self, path=None, billing_cfg=None, flush_s=5.0):
+        self.path = path or os.path.join(RUNTIME_DIR, "billing_stats.json")
+        bcfg = billing_cfg or {}
+        self.standard = str(bcfg.get("standard") or "DeepSeek-V4.1-Flash")
+        self.tier_mode = str(os.environ.get("STRATA_BILL_TIER") or bcfg.get("tier_mode") or "auto").lower()
+        self.default_quota_cny = float(os.environ.get("STRATA_QUOTA_CNY") or bcfg.get("quota_cny", 1000.0))
+        self.default_quota_usd = float(os.environ.get("STRATA_QUOTA_USD") or bcfg.get("quota_usd", 150.0))
+        self.flush_s = float(flush_s)
+        self._lock = threading.Lock()
+        self._dirty = False
+        self._last_write = 0.0
+        self._data = self._load()
+        atexit.register(lambda: self.flush(force=True))
+
+    def _load(self):
+        if os.path.isfile(self.path):
+            try:
+                with open(self.path, "r", encoding="utf-8-sig") as f:
+                    d = json.load(f)
+                if isinstance(d, dict):
+                    return d
+            except Exception:
+                pass
+        return {}
+
+    def current_pricing(self, now=None):
+        if self.tier_mode == "peak":
+            return "peak", PRICING_TABLE["peak"]
+        if self.tier_mode == "offpeak":
+            return "offpeak", PRICING_TABLE["offpeak"]
+        dt = now or datetime.datetime.now()
+        tier = "offpeak" if (2 <= dt.hour < 8) else "peak"
+        return tier, PRICING_TABLE[tier]
+
+    def pricing_meta(self, now=None):
+        tier, r = self.current_pricing(now)
+        return tier, {
+            "standard": self.standard,
+            "tier": tier,
+            "pricing_cny_per_1m": {
+                "input_cache_hit": r["in_hit_m"], "input_cache_miss": r["in_miss_m"],
+                "output": r["out_m"], "image_each": r["image_each"],
+            },
+            "pricing_usd_per_1m": {
+                "input_cache_hit": r["in_hit_m_usd"], "input_cache_miss": r["in_miss_m_usd"],
+                "output": r["out_m_usd"], "image_each": r["image_each_usd"],
+            },
+        }
+
+    def calc_cost(self, prompt_tok, completion_tok, cached_tok=0, images=0, now=None):
+        pt = max(0, int(prompt_tok or 0))
+        ct = max(0, int(completion_tok or 0))
+        cac = max(0, min(int(cached_tok or 0), pt))
+        miss = max(0, pt - cac)
+        img = max(0, int(images or 0))
+        tier, r = self.current_pricing(now)
+        cny = (miss / 1e6) * r["in_miss_m"] + (cac / 1e6) * r["in_hit_m"] + (ct / 1e6) * r["out_m"] + img * r["image_each"]
+        usd = (miss / 1e6) * r["in_miss_m_usd"] + (cac / 1e6) * r["in_hit_m_usd"] + (ct / 1e6) * r["out_m_usd"] + img * r["image_each_usd"]
+        return {
+            "standard": self.standard, "tier": tier,
+            "prompt_tokens": pt, "cached_tokens": cac, "miss_tokens": miss, "completion_tokens": ct,
+            "cost_cny": round(cny, 6), "cost_usd": round(usd, 6),
+        }
+
+    def record(self, key_id, key_name, prompt_tok, completion_tok, cached_tok=0, images=0):
+        info = self.calc_cost(prompt_tok, completion_tok, cached_tok=cached_tok, images=images)
+        day = time.strftime("%Y-%m-%d")
+        with self._lock:
+            bucket = self._data.setdefault(day, {})
+            rec = bucket.setdefault(key_id, {
+                "name": key_name or key_id, "calls": 0,
+                "prompt_tokens": 0, "cached_tokens": 0, "completion_tokens": 0,
+                "cost_cny": 0.0, "cost_usd": 0.0,
+            })
+            if key_name:
+                rec["name"] = key_name
+            rec["calls"] = int(rec.get("calls") or 0) + 1
+            rec["prompt_tokens"] = int(rec.get("prompt_tokens") or 0) + info["prompt_tokens"]
+            rec["cached_tokens"] = int(rec.get("cached_tokens") or 0) + info["cached_tokens"]
+            rec["completion_tokens"] = int(rec.get("completion_tokens") or 0) + info["completion_tokens"]
+            rec["cost_cny"] = round(float(rec.get("cost_cny") or 0.0) + info["cost_cny"], 6)
+            rec["cost_usd"] = round(float(rec.get("cost_usd") or 0.0) + info["cost_usd"], 6)
+            self._dirty = True
+            self._flush_locked(force=False)
+        return info
+
+    def _flush_locked(self, force=False):
+        if not self._dirty:
+            return
+        now = time.monotonic()
+        if not force and (now - self._last_write) < self.flush_s:
+            return
+        try:
+            _atomic_write_json(self.path, self._data)
+            self._dirty = False
+            self._last_write = now
+        except Exception:
+            pass
+
+    def flush(self, force=False):
+        with self._lock:
+            self._flush_locked(force=force)
+
+    def snapshot_all(self):
+        with self._lock:
+            return copy.deepcopy(self._data)
+
+    def summary(self, key_id=None, start_date=None, end_date=None):
+        snap = self.snapshot_all()
+        calls = pt = cac = ct = 0
+        cny = usd = 0.0
+        daily = []
+        for day in sorted(snap.keys()):
+            if not re.match(r"^\d{4}-\d{2}-\d{2}$", str(day)):
+                continue
+            if start_date and day < start_date:
+                continue
+            if end_date and day > end_date:
+                continue
+            entries = snap.get(day)
+            if not isinstance(entries, dict):
+                continue
+            d_cny = d_usd = 0.0
+            for kid, rec in entries.items():
+                if key_id and kid != key_id:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                rc = float(rec.get("cost_cny") or 0.0)
+                ru = float(rec["cost_usd"]) if rec.get("cost_usd") is not None else round(rc * 0.15, 6)
+                calls += int(rec.get("calls") or 0)
+                pt += int(rec.get("prompt_tokens") or 0)
+                cac += int(rec.get("cached_tokens") or 0)
+                ct += int(rec.get("completion_tokens") or 0)
+                cny += rc
+                usd += ru
+                d_cny += rc
+                d_usd += ru
+            if d_cny > 0 or d_usd > 0:
+                try:
+                    ts = int(datetime.datetime.strptime(day, "%Y-%m-%d").timestamp())
+                except Exception:
+                    ts = 0
+                daily.append({
+                    "date": day, "timestamp": ts,
+                    "cost_cny": round(d_cny, 6), "cost_usd": round(d_usd, 6),
+                    "line_items": [{"name": self.standard, "cost": round(d_usd * 100.0, 4)}],
+                })
+        return {
+            "calls": calls, "prompt_tokens": pt, "cached_tokens": cac,
+            "completion_tokens": ct, "cost_cny": round(cny, 6), "cost_usd": round(usd, 6),
+            "daily_costs": daily,
+        }
+
+
+class SpeedTracker:
+    def __init__(self, path=None, flush_s=5.0, keep_days=30):
+        self.path = path or os.path.join(RUNTIME_DIR, "speed_stats.json")
+        self.flush_s = float(flush_s)
+        self.keep_days = int(keep_days)
+        self._lock = threading.Lock()
+        self._dirty = False
+        self._last_write = 0.0
+        self._data = self._load()
+        atexit.register(lambda: self.flush(force=True))
+
+    def _load(self):
+        if os.path.isfile(self.path):
+            try:
+                with open(self.path, "r", encoding="utf-8-sig") as f:
+                    d = json.load(f)
+                if isinstance(d, dict):
+                    return d
+            except Exception:
+                pass
+        return {}
+
+    @staticmethod
+    def _empty_bucket():
+        return {"samples": 0, "tokens": 0, "sec": 0.0, "max_tps": 0.0, "max_at": "", "last_tps": 0.0}
+
+    def record(self, decode_tps=None, decode_tok=0, decode_sec=0.0, prefill_tps=None, prefill_tok=0, prefill_sec=0.0):
+        day = time.strftime("%Y-%m-%d")
+        hms = time.strftime("%H:%M:%S")
+        with self._lock:
+            d = self._data.setdefault(day, {"decode": self._empty_bucket(), "prefill": self._empty_bucket()})
+            for name, tps, tok, sec in (
+                ("decode", decode_tps, decode_tok, decode_sec),
+                ("prefill", prefill_tps, prefill_tok, prefill_sec),
+            ):
+                if tps is None or tps <= 0 or tok <= 0 or sec <= 0:
+                    continue
+                b = d.setdefault(name, self._empty_bucket())
+                b["samples"] = int(b.get("samples") or 0) + 1
+                b["tokens"] = int(b.get("tokens") or 0) + int(tok)
+                b["sec"] = round(float(b.get("sec") or 0.0) + float(sec), 4)
+                b["last_tps"] = round(float(tps), 1)
+                if float(tps) > float(b.get("max_tps") or 0.0):
+                    b["max_tps"] = round(float(tps), 1)
+                    b["max_at"] = hms
+            days = sorted(k for k in self._data if re.match(r"^\d{4}-\d{2}-\d{2}$", str(k)))
+            for old in days[:-self.keep_days]:
+                self._data.pop(old, None)
+            self._dirty = True
+            self._flush_locked(force=False)
+
+    def _flush_locked(self, force=False):
+        if not self._dirty:
+            return
+        now = time.monotonic()
+        if not force and (now - self._last_write) < self.flush_s:
+            return
+        try:
+            _atomic_write_json(self.path, self._data)
+            self._dirty = False
+            self._last_write = now
+        except Exception:
+            pass
+
+    def flush(self, force=False):
+        with self._lock:
+            self._flush_locked(force=force)
+
+    def summary(self, day=None):
+        dkey = day or time.strftime("%Y-%m-%d")
+        with self._lock:
+            d = copy.deepcopy(self._data.get(dkey) or {})
+        def _fmt(b):
+            if not isinstance(b, dict) or not b.get("samples"):
+                return {"avg": None, "max": None, "max_at": "", "last": None, "samples": 0}
+            avg = round(float(b["tokens"]) / float(b["sec"]), 1) if float(b.get("sec") or 0) > 0 else None
+            return {
+                "avg": avg, "max": round(float(b.get("max_tps") or 0), 1),
+                "max_at": b.get("max_at", ""), "last": round(float(b.get("last_tps") or 0), 1),
+                "samples": int(b.get("samples") or 0),
+            }
+        dec = _fmt(d.get("decode"))
+        pre = _fmt(d.get("prefill"))
+        return {
+            "day": dkey,
+            "decode_avg": dec["avg"], "decode_max": dec["max"], "decode_last": dec["last"], "decode_samples": dec["samples"],
+            "prefill_avg": pre["avg"], "prefill_max": pre["max"], "prefill_last": pre["last"], "prefill_samples": pre["samples"],
+        }
+
+
+# ============================================================
+#  5. 单槽准入队列：P0/P1/P2 + 防饿死 + 同级轮转防霸槽 + 补刀保序
+# ============================================================
+class ConcurrencyQueue:
+    def __init__(self, target_host="127.0.0.1", target_port=8083, max_slots=1,
+                 backend_api_key="", default_model="local-model", default_ctx=131072,
+                 queue_timeout_s=300.0, aging_after=2):
+        self.target_host = target_host
+        self.target_port = int(target_port)
+        self.backend_api_key = backend_api_key
+        env_slots = os.environ.get("STRATA_MAX_SLOTS", "").strip()
+        if env_slots:
+            try:
+                max_slots = int(env_slots)
+            except ValueError:
+                pass
+        self.max_slots = max(1, int(max_slots))
+        self.queue_timeout_s = _env_pos_float("STRATA_QUEUE_TIMEOUT", queue_timeout_s)
+        self.aging_after = max(1, int(aging_after))
+        self._lock = threading.Lock()
+        self._qcond = threading.Condition()
+        self._waiters = []
+        self._seq = 0
+        self.active_text = 0
+        self.active_holder = None
+        self.last_served_key = ""
+        self.total_aging_boosts = 0
+        self.current_model_alias = default_model
+        self.current_total_ctx = int(default_ctx or 131072)
+        self.current_slot_count = 1
+        self._ctx_ttl_s = 5.0
+        self._total_ctx_ts = 0.0
+        self._slot_ctx_cache = 0
+        self._slot_ctx_ts = 0.0
+        self._cached_status = None
+        self._cached_status_ts = 0.0
+        self._cached_metrics = {}
+        self._tls = threading.local()
+
+    def _get_json(self, path, timeout=0.9):
+        headers = {}
+        if self.backend_api_key:
+            headers["Authorization"] = f"Bearer {self.backend_api_key}"
+        req = urllib.request.Request(
+            f"http://{self.target_host}:{self.target_port}{path}",
+            headers=headers, method="GET",
+        )
+        with _LOCAL_OPENER.open(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+    def get_active_model_name(self):
+        ab = os.path.join(RUNTIME_DIR, "active_backend.json")
+        if os.path.isfile(ab):
+            try:
+                with open(ab, "r", encoding="utf-8-sig") as f:
+                    m = json.load(f).get("model_name")
+                if m:
+                    with self._lock:
+                        self.current_model_alias = m
+                    return m
+            except Exception:
+                pass
+        try:
+            st = self._get_json("/v1/status", timeout=0.6)
+            if st.get("model"):
+                with self._lock:
+                    self.current_model_alias = st["model"]
+                return st["model"]
+        except Exception:
+            pass
+        with self._lock:
+            return self.current_model_alias
+
+    def get_current_total_ctx(self, force=False):
+        now_m = time.monotonic()
+        if not force:
+            with self._lock:
+                if self._total_ctx_ts > 0 and (now_m - self._total_ctx_ts) < self._ctx_ttl_s:
+                    return self.current_total_ctx
+        try:
+            st = self._get_json("/v1/status", timeout=0.7)
+            ctx = (st.get("context") or {}).get("native") or st.get("cache_max_tokens")
+            slots = (st.get("concurrency") or {}).get("serving") or 1
+            if isinstance(ctx, int) and ctx > 0:
+                with self._lock:
+                    self.current_total_ctx = ctx
+                    self.current_slot_count = max(1, int(slots))
+                    self._total_ctx_ts = time.monotonic()
+                return ctx
+        except Exception:
+            pass
+        with self._lock:
+            self._total_ctx_ts = time.monotonic()
+            return self.current_total_ctx
+
+    def get_current_slot_ctx(self, force=False):
+        now_m = time.monotonic()
+        if not force:
+            with self._lock:
+                if self._slot_ctx_cache > 0 and (now_m - self._slot_ctx_ts) < self._ctx_ttl_s:
+                    return self._slot_ctx_cache
+        total = self.get_current_total_ctx(force=force)
+        try:
+            slots = self._get_json("/slots", timeout=0.7)
+            if isinstance(slots, list) and slots:
+                sc = slots[0].get("n_ctx")
+                val = int(sc) if (isinstance(sc, int) and sc > 0) else max(4096, total // len(slots))
+                with self._lock:
+                    self._slot_ctx_cache = val
+                    self._slot_ctx_ts = time.monotonic()
+                return val
+        except Exception:
+            pass
+        with self._lock:
+            val = max(4096, total // max(1, self.current_slot_count))
+            self._slot_ctx_cache = val
+            self._slot_ctx_ts = time.monotonic()
+            return val
+
+    def get_strata_metrics(self):
+        try:
+            m = self._get_json("/metrics", timeout=0.8)
+            v1 = {}
+            try:
+                v1 = self._get_json("/v1/status", timeout=0.6)
+            except Exception:
+                pass
+            live = m.get("live") or {}
+            totals = m.get("totals") or {}
+            engine = m.get("engine") or {}
+            last_t = v1.get("last_timings") or {}
+            summary = {
+                "state": live.get("state", "unknown"),
+                "queued": live.get("queued", 0),
+                "prefill_tok_s": live.get("prefill_tok_s_mean") or last_t.get("prompt_per_second") or 0.0,
+                "decode_tok_s": live.get("tok_s") or live.get("tok_s_mean") or last_t.get("predicted_per_second") or 0.0,
+                "drafts_offered": totals.get("drafts_offered", 0),
+                "drafts_accepted": totals.get("drafts_accepted", 0),
+                "engine_version": engine.get("version") or v1.get("engine") or "-",
+                "uptime_s": v1.get("uptime_s", 0),
+                "last_timings": last_t,
+            }
+            with self._lock:
+                self._cached_metrics = summary
+            return summary
+        except Exception:
+            with self._lock:
+                return dict(self._cached_metrics)
+
+    def _grant_locked(self):
+        granted = 0
+        while self._waiters and self.active_text < self.max_slots:
+            for w in self._waiters:
+                if w["base_priority"] == 2 and w["passed"] >= self.aging_after and not w["boosted"]:
+                    w["boosted"] = True
+                    w["priority"] = -1
+                    self.total_aging_boosts += 1
+                    LOG.write_line("gateway", f"[AGING] P2 后台任务被插队 {w['passed']} 次，提权至队首 ({w['label']})")
+            # 同优先级内按 key_id 轮转防霸槽：刚服务过的 key 靠后，其余按入队 seq FIFO
+            pick = min(
+                self._waiters,
+                key=lambda x: (
+                    x["priority"],
+                    1 if (self.last_served_key and x["key_id"] == self.last_served_key) else 0,
+                    x["seq"],
+                ),
+            )
+            for o in self._waiters:
+                if o is not pick and o["base_priority"] == 2 and pick["priority"] < o["priority"]:
+                    o["passed"] += 1
+            self._waiters.remove(pick)
+            pick["granted"] = True
+            self.active_text += 1
+            self.last_served_key = pick["key_id"]
+            self.active_holder = {
+                "key_id": pick["key_id"],
+                "label": pick["label"],
+                "priority": pick["base_priority"],
+                "started_at": time.time(),
+            }
+            granted += 1
+        if granted:
+            self._qcond.notify_all()
+        return granted
+
+    def acquire(self, timeout=None, priority=1, label="", key_id="",
+                cancel_event=None, client_sock=None, reuse_seq=None, reuse_boosted=False, reuse_passed=0):
+        prio = max(0, min(2, int(priority)))
+        eff_timeout = self.queue_timeout_s if timeout is None else float(timeout)
+        eff_key = str(key_id or label or "")
+        if (cancel_event is not None and cancel_event.is_set()) or _client_sock_eof(client_sock):
+            return False
+        start = time.monotonic()
+        with self._qcond:
+            if reuse_seq is None:
+                self._seq += 1
+                seq = self._seq
+            else:
+                seq = int(reuse_seq)
+                self._seq = max(self._seq, seq)
+            me = {
+                "seq": seq,
+                "priority": -1 if reuse_boosted else prio,
+                "base_priority": prio,
+                "passed": int(reuse_passed or 0),
+                "boosted": bool(reuse_boosted),
+                "granted": False,
+                "label": label,
+                "key_id": eff_key,
+            }
+            self._waiters.append(me)
+            self._grant_locked()
+            while not me["granted"]:
+                if (cancel_event is not None and cancel_event.is_set()) or _client_sock_eof(client_sock):
+                    if me in self._waiters:
+                        self._waiters.remove(me)
+                        self._qcond.notify_all()
+                    return False
+                left = eff_timeout - (time.monotonic() - start)
+                if left <= 0:
+                    if me in self._waiters:
+                        self._waiters.remove(me)
+                        self._qcond.notify_all()
+                    return False
+                self._qcond.wait(min(0.15, left))
+                self._grant_locked()
+        self._tls.ticket = me
+        return True
+
+    def release(self):
+        with self._qcond:
+            self.active_text = max(0, self.active_text - 1)
+            if self.active_text == 0:
+                self.active_holder = None
+            self._grant_locked()
+            self._qcond.notify_all()
+        self._tls.ticket = None
+
+    def yield_slot(self, timeout=None, cancel_event=None, client_sock=None):
+        """补刀前让路：释放槽位并保留原入队序号 seq、老化 bonus 与 passed 计数重新排队。"""
+        tk = getattr(self._tls, "ticket", None)
+        if not tk:
+            return True
+        seq, prio, label, key_id = tk["seq"], tk["base_priority"], tk["label"], tk["key_id"]
+        boosted, passed = tk["boosted"], tk.get("passed", 0)
+        self.release()
+        return self.acquire(
+            timeout=timeout, priority=prio, label=label, key_id=key_id,
+            cancel_event=cancel_event, client_sock=client_sock,
+            reuse_seq=seq, reuse_boosted=boosted, reuse_passed=passed,
+        )
+
+    def yield_and_reacquire(self, timeout=None, cancel_event=None, client_sock=None):
+        """兼容旧调用别名。"""
+        return self.yield_slot(timeout=timeout, cancel_event=cancel_event, client_sock=client_sock)
+
+    def snapshot(self):
+        with self._qcond:
+            holder = None
+            if self.active_holder:
+                st = float(self.active_holder["started_at"])
+                holder = {**self.active_holder, "held_s": round(max(0.0, time.time() - st), 1)}
+            return {
+                "active_text": self.active_text,
+                "max_slots": self.max_slots,
+                "queue_length": len(self._waiters),
+                "active_holder": holder,
+                "aging_boosts": self.total_aging_boosts,
+            }
+
+    def is_busy(self):
+        with self._qcond:
+            return self.active_text >= self.max_slots or len(self._waiters) > 0
+
+    def get_dynamic_status(self, pruning_cfg=None):
+        now = time.time()
+        qsnap = self.snapshot()
+        try:
+            v1 = self._get_json("/v1/status", timeout=0.9)
+            slots_data = self._get_json("/slots", timeout=0.9)
+            sm = self.get_strata_metrics()
+            total_ctx = int((v1.get("context") or {}).get("native") or self.current_total_ctx)
+            slot_ctx = total_ctx
+            active_n = 0
+            active_pt = 0
+            slots_detail = []
+            if isinstance(slots_data, list):
+                for idx, s in enumerate(slots_data):
+                    n_ctx = int(s.get("n_ctx") or total_ctx)
+                    slot_ctx = n_ctx
+                    is_p = bool(s.get("is_processing"))
+                    n_pr = int(s.get("n_prompt_tokens") or 0)
+                    if is_p:
+                        active_n += 1
+                        active_pt = max(active_pt, n_pr)
+                    slots_detail.append({
+                        "slot_num": int(s.get("id", idx)) + 1,
+                        "is_active": is_p,
+                        "stage": ("prefill" if sm.get("state") == "reading" else "generating") if is_p else "idle",
+                        "n_ctx": n_ctx,
+                        "n_prompt": n_pr,
+                        "ctx_pct": round(n_pr / max(1, n_ctx) * 100.0, 1),
+                    })
+            guard_t, _ = cm.calc_context_guard_thresholds(slot_ctx, pruning_cfg)
+            st = {
+                "backend_online": True,
+                "model_name": self.get_active_model_name(),
+                "total_ctx": total_ctx,
+                "slot_ctx": slot_ctx,
+                "guard_threshold": guard_t,
+                "text_active": active_n,
+                "text_max": max(1, len(slots_detail)),
+                "active_prompt_tokens": active_pt,
+                "slots_detail": slots_detail,
+                **qsnap,
+            }
+            with self._lock:
+                self._cached_status = st
+                self._cached_status_ts = now
+            return st
+        except Exception:
+            with self._lock:
+                if self._cached_status and (now - self._cached_status_ts) < 2.5:
+                    out = dict(self._cached_status)
+                    out.update(qsnap)
+                    return out
+            fallback_ctx = self.current_total_ctx
+            guard_t, _ = cm.calc_context_guard_thresholds(fallback_ctx, pruning_cfg)
+            return {
+                "backend_online": False,
+                "model_name": self.get_active_model_name(),
+                "total_ctx": fallback_ctx,
+                "slot_ctx": fallback_ctx,
+                "guard_threshold": guard_t,
+                "text_active": 0,
+                "text_max": 0,
+                "active_prompt_tokens": 0,
+                "slots_detail": [],
+                **qsnap,
+            }
+
+
+# ============================================================
+#  6. 文本提取、会话头透传与二分前缀指纹诊断
+# ============================================================
+_PASS_SESSION_HEADERS = (
+    "x-opencode-session-id", "x-opencode-session", "x-llm-flow-id",
+    "x-claude-code-session-id", "x-session-id", "x-session-affinity",
+    "x-grok-conv-id", "x-grok-session-id",
+)
+_INJECTED_PREFIXES = (
+    "<system-reminder", "<hindsight", "<untrusted-memory", "<compacted-summary",
+    "<available_skills>", "current runtime context", "time sampled",
+    "the approval policy changed", "this is an automatically generated checkpoint",
+)
+_DATA_URI_IMG_RE = re.compile(r"data:image/[^;\"']+;base64,[A-Za-z0-9+/=]+")
+_RE_CJK_BLOCK = re.compile(
+    r"[\u1100-\u11FF\u2E80-\u303F\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF"
+    r"\uA960-\uA97F\uAC00-\uD7AF\uF900-\uFAFF\uFE30-\uFE4F\uFF00-\uFFEF\U00020000-\U0003FFFF]+"
+)
+
+
+def _extract_text(c):
+    if c is None:
+        return ""
+    if isinstance(c, str):
+        return c
+    if isinstance(c, list):
+        return "".join(
+            p.get("text", "") for p in c
+            if isinstance(p, dict) and p.get("type") in ("text", "input_text", "output_text")
+        )
+    return str(c)
+
+
+def _is_injected_block(text):
+    t = (text or "").lstrip().lower()
+    return (not t) or any(t.startswith(p) for p in _INJECTED_PREFIXES)
+
+
+def extract_client_session_id(headers):
+    for h in _PASS_SESSION_HEADERS:
+        v = (headers.get(h) or "").strip()
+        if v:
+            return v[:200], h
+    return "", ""
+
+
+def compute_conv_id(msgs=None, inp=None, instr=None, key_name=""):
+    seq = msgs if (isinstance(msgs, list) and msgs) else (inp if isinstance(inp, list) else [])
+    if not seq:
+        return "-"
+    sys_parts = [instr] if (isinstance(instr, str) and instr.strip()) else []
+    sys_parts.extend(
+        _extract_text(m.get("content")) for m in seq
+        if isinstance(m, dict) and m.get("role") in ("system", "developer")
+    )
+    first_user = ""
+    fallback = ""
+    for m in seq:
+        if isinstance(m, dict) and m.get("role") == "user":
+            txt = _extract_text(m.get("content"))
+            if not fallback:
+                fallback = txt
+            if not _is_injected_block(txt):
+                first_user = txt
+                break
+    raw = f"{key_name}\x00{''.join(sys_parts)[:4000]}\x00{(first_user or fallback)[:400]}"
+    return hashlib.sha1(raw.encode("utf-8", "replace")).hexdigest()[:8]
+
+
+class PrefixDiagnostics:
+    def __init__(self, keep=32, warn_ratio=0.5, warn_min_tok=20000):
+        self.keep = int(keep)
+        self.warn_ratio = float(os.environ.get("STRATA_CACHE_WARN", warn_ratio))
+        self.warn_min_tok = int(os.environ.get("STRATA_CACHE_WARN_MIN", warn_min_tok))
+        self._lock = threading.Lock()
+        self._prev_fp = {}
+        self._last_cache = {}
+
+    @staticmethod
+    def _common_prefix_len(a, b):
+        lo, hi = 0, min(len(a), len(b))
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if a[:mid] == b[:mid]:
+                lo = mid
+            else:
+                hi = mid - 1
+        return lo
+
+    def fingerprint(self, body, sid, path):
+        if not isinstance(body, dict):
+            return "", False
+        msgs = body.get("messages") or body.get("input") or []
+        if not isinstance(msgs, list) or not msgs:
+            return "", False
+        tools_txt = json.dumps(body.get("tools") or "", ensure_ascii=False)
+        sys_extra = str(body.get("system") or body.get("instructions") or "")
+        parts = [json.dumps(m, ensure_ascii=False) for m in msgs]
+        all_txt = tools_txt + "\x00" + sys_extra + "\x00" + "\x00".join(parts)
+        h = hashlib.sha1(all_txt.encode("utf-8", "replace")).hexdigest()[:8]
+        key = (sid, path)
+        now = time.monotonic()
+        diverged = False
+        detail = f"all={h} n={len(msgs)}"
+        with self._lock:
+            prev = self._prev_fp.get(key)
+            self._prev_fp[key] = (all_txt, now)
+            if len(self._prev_fp) > self.keep:
+                for k, _ in sorted(self._prev_fp.items(), key=lambda kv: kv[1][1])[:-self.keep]:
+                    self._prev_fp.pop(k, None)
+        if prev is not None:
+            old_txt = prev[0]
+            lcp = self._common_prefix_len(old_txt, all_txt)
+            if lcp < len(old_txt) * 0.9:
+                diverged = True
+                detail += f" div@{lcp}/{len(old_txt)}"
+        return detail, diverged
+
+    def check_cache_cliff(self, sid, prompt_tok, cached_tok, fp_info=""):
+        if prompt_tok < self.warn_min_tok:
+            return False
+        rate = cached_tok / max(1, prompt_tok)
+        with self._lock:
+            prev_rate = self._last_cache.get(sid)
+            self._last_cache[sid] = rate
+            if len(self._last_cache) > 256:
+                self._last_cache.pop(next(iter(self._last_cache)))
+        if prev_rate is not None and prev_rate >= 0.4 and rate < prev_rate * self.warn_ratio:
+            LOG.write_line(
+                "gateway",
+                f"[CACHE] 断崖 sid={sid}: {prev_rate*100:.1f}% -> {rate*100:.1f}% "
+                f"(cached={cached_tok}/{prompt_tok}) {fp_info}",
+            )
+            return True
+        return False
+
+
+# ============================================================
+#  7. 多维难度引擎 v8.0 + 会话粘性锁 + 思考/输出解耦
+# ============================================================
+_EFFORT_RANK = {"none": 0, "off": 0, "low": 1, "minimal": 1, "medium": 2, "high": 3, "xhigh": 4, "max": 4, "extreme": 4}
+_TOOL_ERROR_RE = re.compile(
+    r"(Traceback|SyntaxError|TypeError|ValueError|PermissionError|FileNotFoundError|"
+    r"Error:|Exception|Failed|exit code:\s*[1-9]\d*|exit status\s+[1-9]\d*|"
+    r"timed out|blocked:|command not found|不是内部或外部命令)",
+    re.I,
+)
+_RE_MATH_LATEX = re.compile(r"(\\int|\\sum|\\prod|\\frac|\\sqrt|O\s*\(\s*N)", re.I)
+_RE_MATH_DOMAIN = re.compile(
+    r"(数学证明|严格证明|数学归纳|反证法|微积分|微分方程|概率分布|贝叶斯|矩阵特征|线性规划|"
+    r"动态规划|算法复杂度|公式推导|数学建模|最优解|财务对账|多表核验|勾稽关系|"
+    r"\bproof\b|\btheorem\b|\bdynamic programming\b|\beigenvalue\b)",
+    re.I,
+)
+_RE_CODE_DOMAIN = re.compile(
+    r"(```|def\s+\w+|class\s+\w+|import\s+\w+|function\s*\(|\bSELECT\b|\bUPDATE\b|\bpython\b|"
+    r"\bjavascript\b|\btypescript\b|\bjava\b|c\+\+|\bgolang\b|\brust\b|\bsql\b|\bpowershell\b|"
+    r"\.py\b|\.json\b|\.bat\b|traceback|syntaxerror|\bbug\b|报错|异常|代码|脚本|函数|接口|网关|重构|调试|编译|审查)",
+    re.I,
+)
+_RE_HARD_SIGNALS = re.compile(
+    r"(架构|重构|系统设计|底层原理|源码|并发|多线程|异步|竞态|死锁|内存泄漏|性能调优|压测|基准测试|"
+    r"根因|深度排查|全盘|完整实现|从零实现|安全漏洞|迁移方案|回滚|幂等|解耦|跨机|分布式|多阶段|"
+    r"\barchitecture\b|\brefactor\b|\bconcurrency\b|\bdeadlock\b|\brace condition\b|\broot\s*cause\b|\bmigration\b)",
+    re.I,
+)
+_RE_MULTI_STEP = re.compile(r"(phase\s*[0-9一二三四]|阶段\s*[0-9一二三四]|步骤\s*[0-9一二三四]|(?:^|\n)\s*1[\.、)].+(?:\n.*){0,6}(?:^|\n)\s*2[\.、)])", re.I)
+_RE_CONSTRAINTS = re.compile(r"(边界条件|严禁|必须同时|严格按照|兼容性|零改动|不破坏|原子性|单元测试|回归测试|验收标准)", re.I)
+_RE_LIGHTWEIGHT = re.compile(r"(翻译|润色|改错字|转成\s*json|提炼摘要|一句话|提取字段|列出目录|重命名|是什么|怎么查|解释一下|简单说)", re.I)
+_QUICK_CONFIRMS = ("继续", "好的", "好", "行", "收到", "明白", "没问题", "确认", "下一步", "开始", "执行", "同意", "你好", "ok", "okay", "yes", "sure", "continue", "proceed")
+_TOOL_MARKERS = ("tool call", "tool result", "command output", "exit code", "stdout:", "stderr:", "[tool_result]")
+_INLINE_THINK_RE = re.compile(r"(?:^|\s)/think(?:\s|$)", re.I)
+_INLINE_NOTHINK_RE = re.compile(r"(?:^|\s)/nothink(?:\s|$)", re.I)
+
+TASK_ALIAS = {
+    "coding": ("code", "dev", "program", "编程", "开发", "代码"),
+    "math": ("math", "数学", "逻辑", "logic", "reason"),
+    "tools": ("tool", "json", "工具", "function", "agent"),
+    "rag": ("rag", "知识", "检索", "search", "kb"),
+    "writing": ("writ", "写作", "创作", "文学"),
+    "chat": ("chat", "闲聊", "general", "default", "qa"),
+}
+
+
+class DifficultyEngine:
+    def __init__(self, profile, profiles_doc, sticky_enabled=None, sticky_ttl_s=3600, conv_max=256):
+        self.profile = profile or {}
+        self.profiles_doc = profiles_doc or {}
+        self.virtual_profiles = self.profiles_doc.get("virtual_profiles") or {}
+        self.sticky_enabled = (os.environ.get("STRATA_EFFORT_STICKY", "1") != "0") if sticky_enabled is None else bool(sticky_enabled)
+        self.sticky_ttl_s = int(os.environ.get("STRATA_EFFORT_TTL", str(sticky_ttl_s)))
+        self.conv_max = int(os.environ.get("STRATA_CONV_EFFORT_MAX", str(conv_max)))
+        self._lock = threading.Lock()
+        self._conv_effort = {}
+
+    def _get_spec(self, label):
+        specs = self.profile.get("auto_spec") or {}
+        row = specs.get(label) or specs.get("general_balanced") or {}
+        return (
+            row.get("effort", "medium"),
+            int(row.get("budget", 6144)),
+            float(row.get("temperature", 0.7)),
+            float(row.get("top_p", 0.9)),
+            float(row.get("presence_penalty", 0.3)),
+        )
+
+    def _sticky(self, sid, effort, budget):
+        if not self.sticky_enabled or not sid or sid == "-":
+            return effort, budget, False
+        now = time.time()
+        with self._lock:
+            for k in [k for k, v in self._conv_effort.items() if now - v[2] > self.sticky_ttl_s]:
+                self._conv_effort.pop(k, None)
+            if len(self._conv_effort) > self.conv_max:
+                for k, _ in sorted(self._conv_effort.items(), key=lambda kv: kv[1][2])[:len(self._conv_effort) - self.conv_max]:
+                    self._conv_effort.pop(k, None)
+            prev = self._conv_effort.get(sid)
+            if not prev:
+                self._conv_effort[sid] = (effort, budget, now)
+                return effort, budget, False
+            if _EFFORT_RANK.get(str(effort).lower(), 0) > _EFFORT_RANK.get(str(prev[0]).lower(), 0):
+                self._conv_effort[sid] = (effort, budget, now)
+                return effort, budget, False
+            # 只锁 effort 保 KV 前缀，允许单轮思考预算动态回落
+            self._conv_effort[sid] = (prev[0], budget, now)
+            return prev[0], budget, True
+
+    def _remember(self, sid, effort, budget):
+        if not sid or sid == "-":
+            return
+        with self._lock:
+            self._conv_effort[sid] = (str(effort), int(budget or 0), time.time())
+
+    def classify(self, messages):
+        if not isinstance(messages, list) or not messages:
+            ef, bg, *_ = self._get_spec("lightweight")
+            return "lightweight", ef, bg, 0, "空消息"
+
+        total_chars = 0
+        tool_turns = 0
+        recent_tool_texts = []
+        for m in messages:
+            if not isinstance(m, dict):
+                continue
+            r = m.get("role", "")
+            t = _extract_text(m.get("content"))
+            total_chars += len(t)
+            if r == "assistant" and m.get("tool_calls"):
+                tool_turns += 1
+            if r in ("tool", "function"):
+                recent_tool_texts.append(t)
+            elif r == "user":
+                ts = t.lstrip()
+                if ts and not _is_injected_block(ts) and any(ts.lower().startswith(mk) for mk in _TOOL_MARKERS):
+                    recent_tool_texts.append(t)
+        recent_err_cnt = sum(1 for txt in recent_tool_texts[-4:] if _TOOL_ERROR_RE.search(txt))
+
+        # 倒序跳过 harness 注入块定位真实最后一条消息
+        probe_role, probe_txt = "", ""
+        for m in reversed(messages):
+            if not isinstance(m, dict):
+                continue
+            r = m.get("role", "")
+            t = _extract_text(m.get("content")).strip()
+            if r == "user" and _is_injected_block(t):
+                continue
+            probe_role, probe_txt = r, t
+            break
+
+        is_tool_turn = probe_role in ("tool", "function") or (
+            probe_role == "user" and any(probe_txt.lower().startswith(mk) for mk in _TOOL_MARKERS)
+        )
+        if is_tool_turn:
+            if _TOOL_ERROR_RE.search(probe_txt):
+                label = "deep_engineering" if recent_err_cnt >= 2 else "agent_tool_err"
+                sc = 5 if recent_err_cnt >= 2 else 3
+                why = f"连续工具报错x{recent_err_cnt}" if recent_err_cnt >= 2 else "工具报错堆栈"
+            else:
+                label, sc, why = "agent_tool", 1, f"工具流转(第{max(1, tool_turns)}轮)"
+            ef, bg, *_ = self._get_spec(label)
+            return label, ef, bg, sc, why
+
+        user_query = ""
+        for m in reversed(messages):
+            if isinstance(m, dict) and m.get("role") == "user":
+                txt = _extract_text(m.get("content")).strip()
+                if txt and not _is_injected_block(txt) and not any(txt.lower().startswith(mk) for mk in _TOOL_MARKERS):
+                    user_query = txt
+                    break
+        if not user_query:
+            ef, bg, *_ = self._get_spec("lightweight")
+            return "lightweight", ef, bg, 0, "无人类提问"
+
+        qlen = len(user_query)
+        qlow = user_query.lower()
+        if qlen <= 20 and any(qlow == c or qlow.startswith(c) for c in _QUICK_CONFIRMS):
+            if not _RE_CODE_DOMAIN.search(user_query) and not _RE_HARD_SIGNALS.search(user_query):
+                ef, bg, *_ = self._get_spec("quick_reply")
+                return "quick_reply", ef, bg, 0, "短确认"
+
+        has_latex = bool(_RE_MATH_LATEX.search(user_query))
+        is_math = has_latex or bool(_RE_MATH_DOMAIN.search(user_query))
+        is_code = bool(_RE_CODE_DOMAIN.search(user_query))
+        hard_hits = len({m.group(0).lower() for m in _RE_HARD_SIGNALS.finditer(user_query)})
+        has_code_or_trace = ("```" in user_query) or bool(_TOOL_ERROR_RE.search(user_query))
+        is_multi = bool(_RE_MULTI_STEP.search(user_query)) or len({m.group(0).lower() for m in _RE_CONSTRAINTS.finditer(user_query)}) >= 2
+        ctx_heavy = total_chars >= 90000 or tool_turns >= 4 or recent_err_cnt >= 1
+
+        if qlen < 120 and _RE_LIGHTWEIGHT.search(user_query) and hard_hits == 0 and not is_math and not has_code_or_trace and not is_multi:
+            if not is_code or qlen < 60:
+                ef, bg, *_ = self._get_spec("lightweight")
+                return "lightweight", ef, bg, 1, "轻量指令"
+
+        score = 2 if (is_code or is_math) else 1
+        reasons = ["数理"] if is_math else (["工程"] if is_code else [])
+        if qlen >= 800:
+            score += 2
+            reasons.append(f"超长提示({qlen})")
+        elif qlen >= 280:
+            score += 1
+            reasons.append(f"长提示({qlen})")
+        if hard_hits >= 2:
+            score += 2
+            reasons.append(f"硬核词x{hard_hits}")
+        elif hard_hits == 1:
+            score += 1
+            reasons.append("硬核词")
+        if is_multi:
+            score += 1
+            reasons.append("多步/约束")
+        if has_code_or_trace:
+            score += 1
+            reasons.append("含代码/报错")
+        if ctx_heavy:
+            score += 1
+            reasons.append("深上下文")
+
+        if is_math and (score >= 4 or hard_hits >= 1 or has_latex):
+            label = "math_algorithm"
+        elif score >= 4:
+            label = "deep_engineering"
+        elif is_code or is_math:
+            label = "coding_standard"
+        else:
+            label = "general_balanced"
+        ef, bg, *_ = self._get_spec(label)
+        return label, ef, bg, score, "+".join(reasons) or "常规文本"
+
+    def apply(self, body, task_header="", requested_model="", key_name="", sid="-"):
+        if not isinstance(body, dict):
+            return "chat", {"sid": sid, "effort": None, "sticky": False, "client_tiny_cap": False}
+        msgs = body.get("messages") or []
+        req_low = str(requested_model or "").strip().lower()
+        meta = {
+            "sid": sid, "sticky": False, "effort": None, "score": None, "reason": "",
+            "output_budget": None, "client_tiny_cap": False, "virtual_profile": None,
+        }
+
+        # 虚拟档位预设（叠加模型画像的 virtual_overrides）
+        vp_cfg = None
+        if req_low in self.virtual_profiles:
+            vp_cfg = copy.deepcopy(self.virtual_profiles[req_low])
+            ov = (self.profile.get("virtual_overrides") or {}).get(req_low) or {}
+            vp_cfg.update(ov)
+            meta["virtual_profile"] = req_low
+
+        # 内联 /think /nothink 指令（仅检查最后一条真实人类 user 消息）
+        inline_mode = None
+        for m in reversed(msgs):
+            if isinstance(m, dict) and m.get("role") == "user":
+                txt = _extract_text(m.get("content"))
+                if _is_injected_block(txt):
+                    continue
+                if _INLINE_NOTHINK_RE.search(txt):
+                    inline_mode = "nothink"
+                elif _INLINE_THINK_RE.search(txt):
+                    inline_mode = "think"
+                break
+
+        raw_mt = body.get("max_tokens") if body.get("max_tokens") is not None else body.get("max_completion_tokens")
+        if raw_mt is not None:
+            try:
+                mt_i = int(raw_mt)
+                meta["output_budget"] = max(1, mt_i)
+                if mt_i < 256 and not body.get("reasoning_budget_tokens"):
+                    meta["client_tiny_cap"] = True
+            except Exception:
+                pass
+
+        ctk = body.get("chat_template_kwargs")
+        if not isinstance(ctk, dict):
+            ctk = {}
+        anth_th = body.get("thinking") if isinstance(body.get("thinking"), dict) else None
+        thinking_disabled = (
+            inline_mode == "nothink"
+            or ctk.get("enable_thinking") is False
+            or body.get("enable_thinking") is False
+            or (anth_th is not None and anth_th.get("type") == "disabled")
+            or (vp_cfg is not None and vp_cfg.get("enable_thinking") is False)
+        )
+        if inline_mode == "nothink":
+            ctk["enable_thinking"] = False
+            body["enable_thinking"] = False
+            body["reasoning_effort"] = "off"
+            body["chat_template_kwargs"] = ctk
+        elif inline_mode == "think":
+            ctk["enable_thinking"] = True
+            body["enable_thinking"] = True
+            body["chat_template_kwargs"] = ctk
+            thinking_disabled = False
+
+        # 采纳社区修复：画像配置 preserve_thinking: true 且未显式剥离时强制保留历史思考
+        if self.profile.get("preserve_thinking") and os.environ.get("STRATA_STRIP_THINKING", "0") != "1":
+            ctk["preserve_thinking"] = True
+            body["chat_template_kwargs"] = ctk
+        elif os.environ.get("STRATA_STRIP_THINKING", "0") == "1":
+            self._strip_hist_thinking(msgs)
+
+        # 显式 X-Task-Type 优先，其次虚拟档位，其次多维分类器 v8.0
+        task = None
+        h_low = (task_header or "").strip().lower()
+        for tname, keys in TASK_ALIAS.items():
+            if h_low and (h_low == tname or any(k in h_low for k in keys)):
+                task = tname
+                break
+
+        default_mt = int(self.profile.get("default_max_tokens") or 24576)
+        if task and task in (self.profile.get("task_matrix") or {}):
+            fields = dict(self.profile["task_matrix"][task])
+            meta["reason"] = f"显式头({task})"
+        elif vp_cfg is not None:
+            task = f"profile:{req_low}"
+            fields = {
+                "temperature": vp_cfg.get("temperature", 0.7),
+                "top_p": vp_cfg.get("top_p", 0.9),
+                "top_k": (self.profile.get("sampling_thinking") or {}).get("top_k", 20),
+                "min_p": 0.0,
+                "presence_penalty": vp_cfg.get("presence_penalty", 0.3),
+                "reasoning_effort": vp_cfg.get("effort", "low"),
+                "reasoning_budget_tokens": vp_cfg.get("budget", 4096),
+                "max_tokens": default_mt,
+            }
+            meta["reason"] = f"虚拟档位({req_low})"
+        else:
+            dyn_label, dyn_ef, dyn_bg, dyn_sc, dyn_why = self.classify(msgs)
+            meta["score"] = dyn_sc
+            meta["reason"] = dyn_why
+            if body.get("reasoning_effort") is None and not thinking_disabled:
+                dyn_ef, dyn_bg, stuck = self._sticky(sid, dyn_ef, dyn_bg)
+                meta["sticky"] = stuck
+            dyn_ef = cm.normalize_effort_for_profile(dyn_ef, self.profile) or dyn_ef
+            _ef0, _bg0, tp, top_p, pp = self._get_spec(dyn_label)
+            task = f"auto:{dyn_label}"
+            samp_base = (self.profile.get("sampling_non_thinking") if thinking_disabled else self.profile.get("sampling_thinking")) or {}
+            fields = {
+                "temperature": samp_base.get("temperature", tp) if thinking_disabled else tp,
+                "top_p": samp_base.get("top_p", top_p) if thinking_disabled else top_p,
+                "top_k": samp_base.get("top_k", 20),
+                "min_p": samp_base.get("min_p", 0.0),
+                "presence_penalty": samp_base.get("presence_penalty", pp) if thinking_disabled else pp,
+                "reasoning_effort": "off" if thinking_disabled else dyn_ef,
+                "reasoning_budget_tokens": 0 if thinking_disabled else dyn_bg,
+                "max_tokens": default_mt,
+            }
+
+        if body.get("reasoning_effort") is not None and not thinking_disabled:
+            norm = cm.normalize_effort_for_profile(body["reasoning_effort"], self.profile)
+            if norm:
+                body["reasoning_effort"] = norm
+            self._remember(sid, body["reasoning_effort"], body.get("reasoning_budget_tokens") or 0)
+            meta["effort"] = body["reasoning_effort"]
+        elif not thinking_disabled:
+            ef_val = cm.normalize_effort_for_profile(fields.get("reasoning_effort"), self.profile)
+            if ef_val:
+                body["reasoning_effort"] = ef_val
+                meta["effort"] = ef_val
+            if body.get("reasoning_budget_tokens") is None and fields.get("reasoning_budget_tokens"):
+                body["reasoning_budget_tokens"] = int(fields["reasoning_budget_tokens"])
+        else:
+            meta["effort"] = "off"
+
+        for k in ("temperature", "top_p", "top_k", "min_p", "presence_penalty"):
+            if body.get(k) is None and fields.get(k) is not None:
+                body[k] = fields[k]
+        if meta["output_budget"] is None:
+            meta["output_budget"] = int(fields.get("max_tokens", default_mt))
+        if body.get("max_tokens") is None and body.get("max_completion_tokens") is None:
+            body["max_tokens"] = int(fields.get("max_tokens", default_mt))
+        return task, meta
+
+    @staticmethod
+    def _strip_hist_thinking(msgs):
+        keep_latest = True
+        for m in reversed(msgs):
+            if not isinstance(m, dict) or m.get("role") != "assistant":
+                continue
+            if keep_latest:
+                keep_latest = False
+                continue
+            m.pop("reasoning_content", None)
+            c = m.get("content")
+            if isinstance(c, list):
+                m["content"] = [p for p in c if not (isinstance(p, dict) and p.get("type") in ("thinking", "reasoning"))]
+
+
+def decouple_thinking_output(body, n_ctx, est_prompt_tok, meta, pruning_cfg=None, prio=1):
+    """按实时 slot_ctx 缩放解耦思考预算与正文输出预算（保留客户端 <256 热身保护）。"""
+    if not isinstance(body, dict):
+        return 0, 0, False
+    if meta.get("client_tiny_cap"):
+        mt = int(body.get("max_tokens") or body.get("max_completion_tokens") or 0)
+        return mt, mt, False
+    pcfg = pruning_cfg or {}
+    max_out_cap = max(8192, int(os.environ.get("STRATA_MAX_OUTPUT_CAP") or pcfg.get("max_output_cap", 65536)))
+    max_tot_cap = max(16384, int(os.environ.get("STRATA_MAX_TOTAL_CAP") or pcfg.get("max_total_cap", 114688)))
+
+    ctk = body.get("chat_template_kwargs")
+    anth_th = body.get("thinking") if isinstance(body.get("thinking"), dict) else None
+    thinking_disabled = (
+        (isinstance(ctk, dict) and ctk.get("enable_thinking") is False)
+        or body.get("enable_thinking") is False
+        or (anth_th is not None and anth_th.get("type") == "disabled")
+    )
+    n_ctx = max(8192, int(n_ctx or 131072))
+    safe_out_cap = min(max_out_cap, max(2048, int(n_ctx * 0.45)))
+    raw_out = meta.get("output_budget") or body.get("max_tokens") or body.get("max_completion_tokens") or 24576
+    out_budget = min(max(256, int(raw_out)), safe_out_cap)
+    body.pop("max_completion_tokens", None)
+
+    think_budget = 0
+    if not thinking_disabled:
+        if body.get("reasoning_budget_tokens"):
+            try:
+                think_budget = max(think_budget, int(body["reasoning_budget_tokens"]))
+            except Exception:
+                pass
+        if anth_th and anth_th.get("type") == "enabled" and anth_th.get("budget_tokens"):
+            try:
+                think_budget = max(think_budget, int(anth_th["budget_tokens"]))
+            except Exception:
+                pass
+
+    ctx_rem = max(2048, n_ctx - max(0, int(est_prompt_tok or 0)) - 2048)
+    total_cap = min(max_tot_cap, max(4096, int(n_ctx * 0.65)), ctx_rem)
+    if think_budget > 0:
+        min_ratio = (think_budget * 4 + 2) // 3 + 512
+        desired = max(out_budget + think_budget, min_ratio)
+        if desired <= total_cap:
+            body["max_tokens"] = desired
+        else:
+            guar_out = min(out_budget, max(2048, total_cap // 3))
+            avail_think = min(think_budget, max(512, total_cap - guar_out), max(512, int(total_cap * 0.75)))
+            body["max_tokens"] = total_cap
+            if body.get("reasoning_budget_tokens") is not None:
+                body["reasoning_budget_tokens"] = avail_think
+            if anth_th and anth_th.get("type") == "enabled" and anth_th.get("budget_tokens") is not None:
+                anth_th["budget_tokens"] = avail_think
+        return out_budget, int(body["max_tokens"]), True
+
+    body["max_tokens"] = min(out_budget, ctx_rem)
+    return out_budget, int(body["max_tokens"]), False
+
+
+# ============================================================
+#  8. 四路死循环检测 + 软折叠逃逸与写盘 shell 豁免
+# ============================================================
+TEXT_LOOP_RATIO = 0.78
+TEXT_LOOP_MIN_CHARS = 20
+TEXT_LOOP_KEEP = 12
+_RESP_ERR_RE = re.compile(
+    r"(?:^fatal error:|incompatible payload|rejected before execution|unavailable tool|"
+    r"unknown tool|no such tool|does not exist|tool .* failed|^exit code:\s*[1-9]\d*|command timed out)",
+    re.I,
+)
+_SHELL_TOOLS = {"terminal", "execute_code", "bash", "shell", "run_command", "process_manage"}
+_MUTATING_TOOLS = {"edit", "write", "write_file", "edit_file", "apply_edits", "apply_patch", "multi_edit", "notebook_edit", "patch", "skill_manage", "memory"}
+_SHELL_WRITE_RE = re.compile(
+    r">>|>|<<|--in-place|\b(mkdir|touch|mv|cp|rm|tee|sed|awk|patch|git|curl|wget|scp|rsync|tar|unzip|pip|npm|uv)\b"
+    r"|write_file|open\s*\(|\.write\s*\(|shutil\.|os\.(remove|rename|makedirs|mkdir)|Set-Content|Out-File|New-Item",
+    re.I,
+)
+
+
+def _norm_text_loop(t, keep=400):
+    t = re.sub(r"[\s\u3000]+", "", t or "")
+    t = re.sub(r"[，。！？、；：,.!?;:\"'“”‘’（）()\[\]【】<>《》\-—_~`…·|/\\*#>]+", "", t)
+    return t[:keep]
+
+
+def _sim_text_loop(a, b):
+    if not a or not b or len(a) < TEXT_LOOP_MIN_CHARS or len(b) < TEXT_LOOP_MIN_CHARS:
+        return 0.0
+    return difflib.SequenceMatcher(None, a[-400:], b[-400:]).ratio()
+
+
+def _collect_tool_runs(msgs, limit=40):
+    sigs, names = [], []
+    for m in reversed(msgs or []):
+        if not isinstance(m, dict):
+            continue
+        role = m.get("role")
+        if role in ("tool", "function"):
+            continue
+        if role == "user":
+            if _is_injected_block(_extract_text(m.get("content"))):
+                continue
+            break
+        if role == "assistant":
+            tcs = m.get("tool_calls")
+            if not isinstance(tcs, list) or not tcs:
+                break
+            out_sig, out_names = [], []
+            for tc in tcs:
+                if not isinstance(tc, dict):
+                    continue
+                fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+                nm = fn.get("name")
+                out_sig.append([nm, fn.get("arguments")])
+                if nm and nm not in out_names:
+                    out_names.append(nm)
+            if not out_sig:
+                break
+            sigs.append(json.dumps(out_sig, ensure_ascii=False, sort_keys=True))
+            names.append(out_names)
+            if len(sigs) >= limit:
+                break
+    return sigs, names
+
+
+def detect_tool_loop(msgs):
+    sigs, _ = _collect_tool_runs(msgs)
+    if not sigs:
+        return None, 0
+    run = 1
+    for s in sigs[1:]:
+        if s == sigs[0]:
+            run += 1
+        else:
+            break
+    return sigs[0], run
+
+
+def detect_tool_name_loop(msgs):
+    _, names = _collect_tool_runs(msgs)
+    if not names or not names[0]:
+        return None, 0
+    run = 1
+    for ns in names[1:]:
+        if ns == names[0]:
+            run += 1
+        else:
+            break
+    return "/".join(names[0]), run
+
+
+def detect_assistant_text_loop(msgs):
+    """difflib 0.78 助手正文复读检测（兼容单句与 A/B 交替复读）。"""
+    bodies = []
+    for m in reversed(msgs or []):
+        if not isinstance(m, dict):
+            continue
+        role = m.get("role")
+        if role == "user":
+            if _is_injected_block(_extract_text(m.get("content"))):
+                continue
+            break
+        if role != "assistant":
+            continue
+        txt = _extract_text(m.get("content"))
+        if txt.strip() and not _is_injected_block(txt):
+            bodies.append(txt)
+            if len(bodies) >= TEXT_LOOP_KEEP:
+                break
+    if len(bodies) < 3:
+        return 0, "", 0
+    bodies.reverse()
+    norms = [_norm_text_loop(b) for b in bodies]
+    tail = [len(norms) - 1]
+    variants = {norms[-1]}
+    for k in range(len(norms) - 2, -1, -1):
+        cand = norms[k]
+        if len(cand) < TEXT_LOOP_MIN_CHARS:
+            break
+        best = max((_sim_text_loop(cand, norms[j]) for j in tail[-4:]), default=0.0)
+        if best < TEXT_LOOP_RATIO:
+            break
+        tail.append(k)
+        variants.add(cand)
+    if len(tail) < 3:
+        return 0, "", 0
+    return len(tail), bodies[-1][:120], len(variants)
+
+
+def detect_responses_loop_guards(inp):
+    empty = {"exact": (None, 0), "name": (None, 0), "error": (None, 0), "text": (0, "", 0)}
+    if not isinstance(inp, list) or not inp:
+        return empty
+    exact_sigs, call_names, err_sigs, bodies = [], [], [], []
+    for item in reversed(inp):
+        if not isinstance(item, dict):
+            continue
+        role, t = item.get("role"), item.get("type")
+        if role == "user":
+            if _is_injected_block(_extract_text(item.get("content"))):
+                continue
+            break
+        if t in ("function_call", "custom_tool_call"):
+            fn = f"{item.get('namespace')}.{item.get('name')}" if item.get("namespace") else (item.get("name") or "")
+            payload = item.get("arguments") if t == "function_call" else item.get("input")
+            exact_sigs.append(json.dumps([fn, payload], ensure_ascii=False, sort_keys=True))
+            if fn:
+                call_names.append(fn)
+        elif t in ("function_call_output", "custom_tool_call_output"):
+            out_s = re.sub(r"\s+", " ", _extract_text(item.get("output")).strip())
+            sig = out_s[:160] if (out_s and (_RESP_ERR_RE.search(out_s) or out_s.lower().startswith(("error:", "fatal ")))) else None
+            err_sigs.append(sig)
+        elif role == "assistant" and t in (None, "message"):
+            txt = _extract_text(item.get("content"))
+            if txt.strip() and not _is_injected_block(txt) and len(bodies) < TEXT_LOOP_KEEP:
+                bodies.append(txt)
+    def _streak(seq):
+        if not seq or seq[0] is None:
+            return None, 0
+        run = 1
+        for x in seq[1:]:
+            if x == seq[0]:
+                run += 1
+            else:
+                break
+        return seq[0], run
+    text_hit = (0, "", 0)
+    if len(bodies) >= 3:
+        bodies.reverse()
+        norms = [_norm_text_loop(b) for b in bodies]
+        tail = [len(norms) - 1]
+        variants = {norms[-1]}
+        if len(norms[-1]) >= 12:
+            for k in range(len(norms) - 2, -1, -1):
+                cand = norms[k]
+                if len(cand) < 12:
+                    break
+                if max((difflib.SequenceMatcher(None, cand[-400:], norms[j][-400:]).ratio() for j in tail[-4:]), default=0.0) < TEXT_LOOP_RATIO:
+                    break
+                tail.append(k)
+                variants.add(cand)
+            if len(tail) >= 3:
+                text_hit = (len(tail), bodies[-1][:120], len(variants))
+    return {"exact": _streak(exact_sigs), "name": _streak(call_names), "error": _streak(err_sigs), "text": text_hit}
+
+
+def preprocess_agent_loop_breaker(messages):
+    """2 楼连续报错软折叠逃逸 + 写盘 shell 命令豁免，返回 (new_msgs, squeezed, soft_hit, reason, hard_hit, hard_reason)。"""
+    if not isinstance(messages, list) or len(messages) < 4:
+        return messages, 0, False, "", False, ""
+    markers = ("blocked:", "[loop guard]", "has now been blocked or failed", "permission denied", "duplicate tool result omitted", "exit status 9009", "command not found", "不是内部或外部命令")
+    def _is_blk(c):
+        low = str(c or "").lower()
+        return any(k in low for k in markers)
+    def _is_asst_tc(m):
+        return isinstance(m, dict) and m.get("role") == "assistant" and bool(m.get("tool_calls"))
+
+    new_msgs, i, squeezed, reasons = [], 0, 0, []
+    while i < len(messages):
+        m = messages[i]
+        if _is_asst_tc(m) and i + 1 < len(messages) and messages[i + 1].get("role") in ("user", "tool") and _is_blk(messages[i + 1].get("content")):
+            pairs = []
+            while i + 1 < len(messages) and _is_asst_tc(messages[i]) and messages[i + 1].get("role") in ("user", "tool") and _is_blk(messages[i + 1].get("content")):
+                pairs.append((messages[i], messages[i + 1]))
+                i += 2
+            if len(pairs) >= 2:
+                new_msgs.extend(pairs[0])
+                skipped = len(pairs) - 2
+                if skipped > 0:
+                    squeezed += skipped * 2
+                    new_msgs.append({"role": "user", "content": f"[Strata 网关断路器] 已折叠此前连续 {skipped} 轮重复失败工具调用，请更换策略。"})
+                    reasons.append(f"折叠{skipped}轮失败")
+                new_msgs.extend(pairs[-1])
+                continue
+            new_msgs.extend(pairs[0])
+            continue
+        new_msgs.append(m)
+        i += 1
+
+    soft_hit = bool(reasons)
+    hard_hit, hard_reason = False, ""
+    if squeezed >= 6:
+        hard_hit, hard_reason = True, f"累计超过 {squeezed // 2} 轮重复失败死循环"
+
+    # 静默重复检测（写盘 shell 命令视作有进展并豁免）
+    trailing = []
+    for m in reversed(new_msgs):
+        if not isinstance(m, dict):
+            continue
+        r = m.get("role")
+        if r == "user":
+            if not str(m.get("content") or "").startswith("[Strata 网关"):
+                break
+        elif r == "assistant" and isinstance(m.get("tool_calls"), list) and m["tool_calls"]:
+            progressed = False
+            for tc in m["tool_calls"]:
+                fn = (tc.get("function") or {}) if isinstance(tc, dict) else {}
+                nm = str(fn.get("name") or "").strip().lower()
+                raw_a = fn.get("arguments")
+                norm_a = json.dumps(raw_a, sort_keys=True, ensure_ascii=False) if isinstance(raw_a, dict) else str(raw_a or "").strip()
+                if nm in _MUTATING_TOOLS or (nm in _SHELL_TOOLS and _SHELL_WRITE_RE.search(norm_a)):
+                    progressed = True
+                    break
+                trailing.append((nm, norm_a))
+            if progressed:
+                break
+    if trailing:
+        cnt = {}
+        for sig in trailing:
+            cnt[sig] = cnt.get(sig, 0) + 1
+        top, max_rep = max(cnt.items(), key=lambda kv: kv[1])
+        if max_rep >= 5:
+            hard_hit, hard_reason = True, f"工具 {top[0]} 同参重复 {max_rep} 次（静默死循环）"
+        elif len(trailing) >= 45:
+            hard_hit, hard_reason = True, f"连续 {len(trailing)} 步无写盘进展"
+        elif max_rep >= 3:
+            soft_hit = True
+            reasons.append(f"静默重复{top[0]}x{max_rep}")
+    return new_msgs, squeezed, soft_hit, "; ".join(reasons), hard_hit, hard_reason
+
+
+# ============================================================
+#  9. 工具 Schema 清洗、假 <tool_call> 消毒与可选 XML 提取
+# ============================================================
+_XML_TOOL_BLOCK_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.S | re.I)
+_XML_FUNC_RE = re.compile(r"<(?:function|invoke)(?:\s*=\s*[\"']?([^\s\"'>/]+)[\"']?|\s+name\s*=\s*[\"']?([^\s\"'>/]+)[\"']?)\s*>(.*?)</(?:function|invoke)>", re.S | re.I)
+_XML_PARAM_RE = re.compile(r"<parameter(?:\s*=\s*[\"']?([^\s\"'>/]+)[\"']?|\s+name\s*=\s*[\"']?([^\s\"'>/]+)[\"']?)\s*>(.*?)</parameter>", re.S | re.I)
+
+
+def sanitize_schema(obj, depth=0):
+    if depth > 12 or not isinstance(obj, dict):
+        return obj, 0
+    fixes = 0
+    out = {}
+    for k, v in obj.items():
+        if k in ("$schema", "additionalProperties") and k == "$schema":
+            fixes += 1
+            continue
+        if isinstance(v, dict):
+            cv, cf = sanitize_schema(v, depth + 1)
+            out[k] = cv
+            fixes += cf
+        elif isinstance(v, list):
+            nl = []
+            for it in v:
+                if isinstance(it, dict):
+                    cv, cf = sanitize_schema(it, depth + 1)
+                    nl.append(cv)
+                    fixes += cf
+                else:
+                    nl.append(it)
+            out[k] = nl
+        else:
+            out[k] = v
+    if out.get("type") == "object" and "properties" not in out:
+        out["properties"] = {}
+        fixes += 1
+    return out, fixes
+
+
+def sanitize_tools(tools):
+    if not isinstance(tools, list):
+        return tools, 0
+    out, total = [], 0
+    for t in tools:
+        if not isinstance(t, dict):
+            continue
+        tc = copy.deepcopy(t)
+        fn = tc.get("function") if isinstance(tc.get("function"), dict) else None
+        if fn and isinstance(fn.get("parameters"), dict):
+            fn["parameters"], cf = sanitize_schema(fn["parameters"])
+            total += cf
+        elif isinstance(tc.get("input_schema"), dict):
+            tc["input_schema"], cf = sanitize_schema(tc["input_schema"])
+            total += cf
+        out.append(tc)
+    return out, total
+
+
+def strip_fake_tool_xml(text):
+    """无 tools 声明时消毒模型幻觉出的假 <tool_call>...</tool_call> XML。"""
+    if not isinstance(text, str) or "<tool_call" not in text.lower():
+        return text, False
+    cleaned = _XML_TOOL_BLOCK_RE.sub("", text).replace("<tool_calls>", "").replace("</tool_calls>", "").strip()
+    return cleaned, cleaned != text.strip()
+
+
+def parse_tool_call_xml(text):
+    if not isinstance(text, str) or not text:
+        return text, []
+    low = text.lower()
+    if "<tool_call" not in low and "<function" not in low and "<invoke" not in low:
+        return text, []
+    calls = []
+    def _coerce(raw):
+        v = (raw or "").strip()
+        if v and (v[0] in "{[\"" or v in ("true", "false", "null") or re.fullmatch(r"-?\d+(?:\.\d+)?", v)):
+            try:
+                return json.loads(v)
+            except Exception:
+                pass
+        return v
+    def _parse_block(blk):
+        got = []
+        for fm in _XML_FUNC_RE.finditer(blk or ""):
+            nm = fm.group(1) or fm.group(2) or ""
+            args = {pm.group(1) or pm.group(2): _coerce(pm.group(3)) for pm in _XML_PARAM_RE.finditer(fm.group(3)) if (pm.group(1) or pm.group(2))}
+            if nm:
+                got.append({"name": nm, "arguments": json.dumps(args, ensure_ascii=False)})
+        if got:
+            return got
+        try:
+            obj = json.loads((blk or "").strip())
+            if isinstance(obj, dict) and obj.get("name"):
+                ar = obj.get("arguments", {})
+                return [{"name": obj["name"], "arguments": ar if isinstance(ar, str) else json.dumps(ar, ensure_ascii=False)}]
+        except Exception:
+            pass
+        return []
+    def _repl(m):
+        got = _parse_block(m.group(1))
+        if not got:
+            return m.group(0)
+        calls.extend(got)
+        return ""
+    cleaned = _XML_TOOL_BLOCK_RE.sub(_repl, text)
+    if not calls and ("<function" in low or "<invoke" in low):
+        for fm in list(_XML_FUNC_RE.finditer(cleaned)):
+            nm = fm.group(1) or fm.group(2) or ""
+            if nm:
+                args = {pm.group(1) or pm.group(2): _coerce(pm.group(3)) for pm in _XML_PARAM_RE.finditer(fm.group(3)) if (pm.group(1) or pm.group(2))}
+                calls.append({"name": nm, "arguments": json.dumps(args, ensure_ascii=False)})
+                cleaned = cleaned.replace(fm.group(0), "")
+    return (cleaned.strip(), calls) if calls else (text, [])
+
+
+def translate_anthropic_to_openai(body, model_name):
+    msgs = []
+    sys_p = body.get("system")
+    if isinstance(sys_p, str) and sys_p.strip():
+        msgs.append({"role": "system", "content": sys_p.strip()})
+    elif isinstance(sys_p, list):
+        st = "\n".join(b.get("text", "") for b in sys_p if isinstance(b, dict))
+        if st.strip():
+            msgs.append({"role": "system", "content": st.strip()})
+    for m in body.get("messages") or []:
+        if not isinstance(m, dict):
+            continue
+        role, c = m.get("role", "user"), m.get("content", "")
+        if isinstance(c, str):
+            msgs.append({"role": role, "content": c})
+            continue
+        if isinstance(c, list):
+            texts, tcs, trs, imgs = [], [], [], []
+            for b in c:
+                if not isinstance(b, dict):
+                    continue
+                bt = b.get("type")
+                if bt == "text":
+                    texts.append(b.get("text", ""))
+                elif bt == "image":
+                    src = b.get("source") or {}
+                    if src.get("type") == "base64":
+                        imgs.append({"type": "image_url", "image_url": {"url": f"data:{src.get('media_type','image/jpeg')};base64,{src.get('data','')}"}})
+                elif bt == "tool_use":
+                    tcs.append({"id": b.get("id", "call_0"), "type": "function", "function": {"name": b.get("name", ""), "arguments": json.dumps(b.get("input", {}), ensure_ascii=False)}})
+                elif bt == "tool_result":
+                    trs.append({"role": "tool", "tool_call_id": b.get("tool_use_id", ""), "content": _extract_text(b.get("content"))})
+            if role == "user":
+                if imgs:
+                    blocks = ([{"type": "text", "text": "\n".join(texts)}] if texts else []) + imgs
+                    msgs.append({"role": "user", "content": blocks})
+                elif texts:
+                    msgs.append({"role": "user", "content": "\n".join(texts)})
+                msgs.extend(trs)
+            elif role == "assistant":
+                am = {"role": "assistant", "content": "\n".join(texts)}
+                if tcs:
+                    am["tool_calls"] = tcs
+                msgs.append(am)
+    out = {"model": model_name, "messages": msgs, "max_tokens": body.get("max_tokens", 16384), "stream": bool(body.get("stream", False))}
+    if body.get("tools"):
+        out["tools"] = [{"type": "function", "function": {"name": t.get("name", ""), "description": t.get("description", ""), "parameters": t.get("input_schema", {"type": "object", "properties": {}})}} for t in body["tools"] if isinstance(t, dict)]
+    return out
+
+
+def translate_openai_to_anthropic(oai, req_model):
+    ch = (oai.get("choices") or [{}])[0]
+    msg = ch.get("message") or {}
+    blocks = []
+    if msg.get("reasoning_content"):
+        blocks.append({"type": "thinking", "thinking": msg["reasoning_content"]})
+    if msg.get("content"):
+        blocks.append({"type": "text", "text": msg["content"]})
+    for tc in msg.get("tool_calls") or []:
+        fn = tc.get("function") or {}
+        try:
+            inp = json.loads(fn.get("arguments") or "{}")
+        except Exception:
+            inp = {}
+        blocks.append({"type": "tool_use", "id": tc.get("id", "toolu_0"), "name": fn.get("name", ""), "input": inp})
+    if not blocks:
+        blocks.append({"type": "text", "text": ""})
+    u = oai.get("usage") or {}
+    fin = ch.get("finish_reason", "stop")
+    stop = "tool_use" if (fin == "tool_calls" or msg.get("tool_calls")) else ("max_tokens" if fin == "length" else "end_turn")
+    return {
+        "id": oai.get("id", f"msg_{int(time.time()*1000)}"), "type": "message", "role": "assistant",
+        "model": req_model, "content": blocks, "stop_reason": stop, "stop_sequence": None,
+        "usage": {"input_tokens": u.get("prompt_tokens", 0), "output_tokens": u.get("completion_tokens", 0)},
+    }
+
+
+def translate_responses_to_openai(body, model_name):
+    msgs = []
+    if isinstance(body.get("instructions"), str) and body["instructions"].strip():
+        msgs.append({"role": "system", "content": body["instructions"].strip()})
+    inp = body.get("input")
+    if isinstance(inp, str):
+        msgs.append({"role": "user", "content": inp})
+    elif isinstance(inp, list):
+        for it in inp:
+            if not isinstance(it, dict):
+                continue
+            t = it.get("type")
+            if t in ("function_call", "custom_tool_call"):
+                raw_a = it.get("arguments") if t == "function_call" else json.dumps({"input": it.get("input", "")}, ensure_ascii=False)
+                msgs.append({"role": "assistant", "content": "", "tool_calls": [{"id": it.get("call_id", "call_0"), "type": "function", "function": {"name": it.get("name", ""), "arguments": raw_a if isinstance(raw_a, str) else json.dumps(raw_a, ensure_ascii=False)}}]})
+            elif t in ("function_call_output", "custom_tool_call_output"):
+                msgs.append({"role": "tool", "tool_call_id": it.get("call_id", "call_0"), "content": _extract_text(it.get("output"))})
+            elif it.get("role"):
+                msgs.append({"role": it["role"], "content": it.get("content", "")})
+    out = {"model": model_name, "messages": msgs, "max_tokens": body.get("max_output_tokens") or 16384, "stream": bool(body.get("stream", False))}
+    if body.get("tools"):
+        tools = []
+        for t in body["tools"]:
+            if not isinstance(t, dict):
+                continue
+            if t.get("type") == "function" and t.get("name"):
+                tools.append({"type": "function", "function": {"name": t["name"], "description": t.get("description", ""), "parameters": t.get("parameters", {"type": "object", "properties": {}})}})
+            elif t.get("type") == "custom" and t.get("name"):
+                tools.append({"type": "function", "function": {"name": t["name"], "description": t.get("description", ""), "parameters": {"type": "object", "properties": {"input": {"type": "string"}}, "required": ["input"]}}})
+        if tools:
+            out["tools"] = tools
+    return out
+
+
+def translate_openai_to_responses(oai, req_model):
+    ch = (oai.get("choices") or [{}])[0]
+    msg = ch.get("message") or {}
+    txt = msg.get("content") or ""
+    tcs = list(msg.get("tool_calls") or [])
+    if not tcs and txt:
+        txt, xml_calls = parse_tool_call_xml(txt)
+        tcs = [{"id": f"call_xml_{i}", "function": c} for i, c in enumerate(xml_calls)]
+    output = []
+    if txt:
+        output.append({"id": f"msg_{int(time.time()*1000)}", "type": "message", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": txt, "annotations": []}]})
+    for tc in tcs:
+        fn = tc.get("function") or {}
+        output.append({"id": f"fc_{tc.get('id','0')}", "type": "function_call", "status": "completed", "call_id": tc.get("id", "call_0"), "name": fn.get("name", ""), "arguments": fn.get("arguments") or "{}"})
+    u = oai.get("usage") or {}
+    return {
+        "id": oai.get("id", f"resp_{int(time.time()*1000)}"), "object": "response", "status": "completed", "model": req_model,
+        "output": output, "output_text": txt,
+        "usage": {"input_tokens": u.get("prompt_tokens", 0), "output_tokens": u.get("completion_tokens", 0), "total_tokens": u.get("total_tokens", 0)},
+    }
+
+
+# ============================================================
+#  10. 异构上下文自适应防爆修剪（C层估算 + 全量 count_tokens + EMA + PR #19841）
+# ============================================================
+def _count_images(obj):
+    n = 0
+    if isinstance(obj, dict):
+        if obj.get("type") in ("image", "image_url", "input_image"):
+            return 1
+        for v in obj.values():
+            n += _count_images(v)
+    elif isinstance(obj, list):
+        for x in obj:
+            n += _count_images(x)
+    return n
+
+
+def rough_estimate_tokens(obj):
+    """C 层正则快算：图片固定按 1024 tok 计，跳过 base64 data URI；CJK 1 tok/字，其余 3.6 字符/tok。"""
+    img_n = _count_images(obj)
+    try:
+        s = obj if isinstance(obj, str) else json.dumps(obj, ensure_ascii=False)
+    except Exception:
+        s = str(obj)
+    if "data:image/" in s:
+        s = _DATA_URI_IMG_RE.sub("", s)
+    cjk = sum(len(m.group(0)) for m in _RE_CJK_BLOCK.finditer(s))
+    other = max(0, len(s) - cjk)
+    return max(1, int(cjk + other / 3.6) + img_n * 1024)
+
+
+def payload_has_images(body):
+    return _count_images(body) > 0 if isinstance(body, dict) else False
+
+
+class ContextGuard:
+    def __init__(self, backend_host="127.0.0.1", backend_port=8083, backend_api_key="", pruning_cfg=None):
+        self.backend_host = backend_host
+        self.backend_port = int(backend_port)
+        self.backend_api_key = backend_api_key
+        self.pruning_cfg = pruning_cfg or {}
+        self._lock = threading.Lock()
+        self._off_until = 0.0
+        self._ema = 1.0
+
+    def calibrate(self, est, actual):
+        if not est or not actual or est < 800 or actual <= 0:
+            return
+        r = actual / est
+        if 0.4 <= r <= 2.5:
+            with self._lock:
+                self._ema = round(self._ema * 0.8 + r * 0.2, 4)
+
+    def _to_anthropic_tools(self, tools):
+        out = []
+        for t in tools or []:
+            if not isinstance(t, dict):
+                continue
+            fn = t.get("function") if isinstance(t.get("function"), dict) else None
+            if fn:
+                out.append({"name": fn.get("name", ""), "description": fn.get("description", ""), "input_schema": fn.get("parameters", {"type": "object", "properties": {}})})
+            elif t.get("name"):
+                out.append({"name": t["name"], "description": t.get("description", ""), "input_schema": t.get("input_schema") or t.get("parameters") or {"type": "object", "properties": {}}})
+        return out
+
+    def count_tokens_exact(self, payload):
+        with self._lock:
+            if time.time() < self._off_until:
+                return None
+        msgs = payload.get("messages") or []
+        sys_txt = "\n".join(_extract_text(m.get("content")) for m in msgs if isinstance(m, dict) and m.get("role") in ("system", "developer"))
+        if isinstance(payload.get("system"), str):
+            sys_txt = (payload["system"] + "\n" + sys_txt).strip()
+        anth_msgs = [
+            {"role": "assistant" if m.get("role") == "assistant" else "user", "content": _extract_text(m.get("content"))}
+            for m in msgs if isinstance(m, dict) and m.get("role") not in ("system", "developer")
+        ]
+        if not anth_msgs:
+            return None
+        req_obj = {"model": "x", "system": sys_txt, "messages": anth_msgs}
+        anth_tools = self._to_anthropic_tools(payload.get("tools"))
+        if anth_tools:
+            req_obj["tools"] = anth_tools
+        raw = json.dumps(req_obj, ensure_ascii=False).encode("utf-8")
+        override = float(os.environ.get("STRATA_COUNT_TIMEOUT", "0") or "0")
+        timeout = override if override > 0 else (10.0 if len(raw) < 200_000 else (20.0 if len(raw) < 800_000 else 35.0))
+        headers = {"Content-Type": "application/json"}
+        if self.backend_api_key:
+            headers["Authorization"] = f"Bearer {self.backend_api_key}"
+        try:
+            req = urllib.request.Request(f"http://{self.backend_host}:{self.backend_port}/v1/messages/count_tokens", data=raw, headers=headers, method="POST")
+            with _LOCAL_OPENER.open(req, timeout=timeout) as r:
+                return int(json.loads(r.read().decode("utf-8")).get("input_tokens", 0))
+        except Exception as e:
+            with self._lock:
+                self._off_until = time.time() + 600.0
+            LOG.write_line("gateway", f"[COUNT] count_tokens 不可用({type(e).__name__})，熔断 600s 改用 EMA={self._ema}")
+            return None
+
+    def estimate(self, payload, is_responses=False):
+        raw = rough_estimate_tokens(payload)
+        with self._lock:
+            return max(1, int(raw * self._ema))
+
+    def enforce(self, payload, slot_cap, is_responses=False):
+        """两阶段 PR #19841 原子裁剪：1) 压旧工具输出保前缀；2) 成对原子丢弃并清孤立 tool_call_id。"""
+        if not isinstance(payload, dict):
+            return payload, False, 0
+        msgs = payload.get("messages")
+        if not isinstance(msgs, list) or not msgs:
+            return payload, False, 0
+        guard_safe, target_safe = cm.calc_context_guard_thresholds(slot_cap, self.pruning_cfg, is_responses=is_responses)
+        raw_est = rough_estimate_tokens({"messages": msgs, "tools": payload.get("tools") or []})
+        with self._lock:
+            cur = max(1, int(raw_est * self._ema))
+        if cur <= guard_safe:
+            return payload, False, 0
+
+        exact = self.count_tokens_exact(payload)
+        if exact is not None:
+            if exact <= guard_safe:
+                self.calibrate(raw_est, exact)
+                return payload, False, 0
+            scale = min(1.0, max(0.45, exact / max(1, raw_est)))
+            cur = exact
+        else:
+            scale = self._ema
+
+        tools_obj = payload.get("tools") or []
+        def _est(mlist):
+            return max(1, int(rough_estimate_tokens({"messages": mlist, "tools": tools_obj}) * scale))
+
+        new_msgs = [copy.deepcopy(m) for m in msgs]
+        # 阶段 1：压缩已消费旧工具输出（保留最新 3 条原文，不改消息条数保前缀与配对）
+        t_idx = [i for i, m in enumerate(new_msgs) if isinstance(m, dict) and m.get("role") == "tool"]
+        for i in (t_idx[:-3] if len(t_idx) > 3 else []):
+            txt = _extract_text(new_msgs[i].get("content"))
+            if len(txt) > 600:
+                new_msgs[i]["content"] = f"[tool output omitted by gateway: {len(txt)} chars]"
+        new_tok = _est(new_msgs)
+
+        # 阶段 2：成对原子丢弃并清理孤立 tool_call_id
+        if new_tok > target_safe and len(new_msgs) > 4:
+            sys_m = [m for m in new_msgs if m.get("role") in ("system", "developer")]
+            conv = [m for m in new_msgs if m.get("role") not in ("system", "developer")]
+            anchor = conv[0] if (conv and conv[0].get("role") == "user") else None
+            rest = conv[1:] if anchor else conv
+            while new_tok > target_safe and len(rest) > 2:
+                cut = 1
+                while cut < len(rest) and rest[cut].get("role") != "user":
+                    cut += 1
+                rest = rest[cut:]
+                assembled = list(sys_m) + ([anchor] if anchor else []) + rest
+                valid_ids = {
+                    tc["id"] for m in assembled if m.get("role") == "assistant"
+                    for tc in (m.get("tool_calls") or []) if isinstance(tc, dict) and tc.get("id")
+                }
+                rest = [
+                    m for m in rest
+                    if not (m.get("role") in ("tool", "function") and m.get("tool_call_id") and m.get("tool_call_id") not in valid_ids)
+                ]
+                new_msgs = list(sys_m) + ([anchor] if anchor else []) + rest
+                new_tok = _est(new_msgs)
+
+        pc = dict(payload)
+        pc["messages"] = new_msgs
+        saved = max(0, cur - new_tok)
+        LOG.write_line("gateway", f"[GUARD] 裁剪 {cur:,} -> {new_tok:,} tok (节省 {saved:,}, 红线 {guard_safe:,}, 目标 {target_safe:,})")
+        return pc, saved > 0, saved
+
+
+def adjust_usage_for_client(usage_obj, guard_triggered=False, guard_saved=0):
+    if not guard_triggered or guard_saved <= 0 or not isinstance(usage_obj, dict):
+        return usage_obj
+    out = dict(usage_obj)
+    for k in ("prompt_tokens", "total_tokens", "input_tokens"):
+        if isinstance(out.get(k), int):
+            out[k] += int(guard_saved)
+    return out
+
+
+# ============================================================
+#  11. 自动补刀辅助（空回复 / 截断续写 + 接缝去重 + 让路保序）
+# ============================================================
+CONT_ENABLE = os.environ.get("STRATA_CONT", "1").lower() not in ("0", "false", "off", "no")
+CONT_MAX_ROUNDS = max(0, int(os.environ.get("STRATA_CONT_MAX", "2")))
+CONT_EMPTY_NUDGE = "继续。直接给出结果；需要调用工具就调用，否则直接输出正文。"
+CONT_CUT_NUDGE = (
+    "从上面断掉的位置继续写，紧接最后一个字符往下写；"
+    "不要重复已经写过的内容，不要重新开头，不要再解释，直接续写正文。"
+)
+WORKSTYLE_MARK = "【开工方式】"
+_WORKSTYLE_BLOCK_RE = re.compile(r"\n*【开工方式】[\s\S]*?(?=\n{2,}|\Z)")
+
+
+def _resolve_cont_config(gateway_cfg):
+    """读取 gateway.continuation 配置，环境变量 STRATA_CONT / STRATA_CONT_MAX 优先覆盖。"""
+    cc = (gateway_cfg or {}).get("continuation") or {}
+    enabled = bool(cc.get("enabled", True))
+    max_rounds = max(0, int(cc.get("max_rounds", 2)))
+    if "STRATA_CONT" in os.environ:
+        enabled = os.environ["STRATA_CONT"].strip().lower() not in ("0", "false", "off", "no")
+    if "STRATA_CONT_MAX" in os.environ:
+        try:
+            max_rounds = max(0, int(os.environ["STRATA_CONT_MAX"].strip()))
+        except ValueError:
+            pass
+    return enabled, max_rounds
+
+
+def _looks_done(text):
+    """正文是否已经自然收尾。"""
+    t = (text or "").rstrip()
+    if not t:
+        return False
+    if t.endswith("```"):
+        return True
+    return t[-1] in "。！？!?…：:；;|）)]}】》\"'”’`"
+
+
+def _needs_cont(finish, text, has_tools, compl_t, max_tok, enabled=None):
+    """严格判定是否需要补刀，返回 '' / 'empty' / 'cut'。"""
+    eff_en = CONT_ENABLE if enabled is None else bool(enabled)
+    if not eff_en or has_tools or finish not in ("stop", "length"):
+        return ""
+    t = (text or "").strip()
+    if max_tok and max_tok < 256:
+        return "empty" if not t else ""
+    if not t:
+        return "empty"
+    hard = bool(max_tok and compl_t and compl_t >= max_tok - 2)
+    if finish == "length" or hard:
+        if len(t) < 20000 and not _looks_done(t):
+            return "cut"
+        return ""
+    if len(t) < 40 and compl_t >= 300 and not _looks_done(t):
+        return "cut"
+    return ""
+
+
+def _stitch(a, b):
+    """拼接续写块并消除接缝重叠字符。"""
+    a = a or ""
+    b = b or ""
+    if not a:
+        return b
+    if not b:
+        return a
+    last = a[-1:]
+    if last.isalnum() or ("\u4e00" <= last <= "\u9fff"):
+        bb = b.lstrip("\r\n")
+        if bb:
+            b = bb
+    for k in range(min(60, len(a), len(b)), 3, -1):
+        if a.endswith(b[:k]):
+            return a + b[k:]
+    return a + b
+
+
+def _merge_overlap(a, b):
+    return _stitch(a, b)
+
+
+def _strip_workstyle(text):
+    if not isinstance(text, str) or WORKSTYLE_MARK not in text:
+        return text
+    return _WORKSTYLE_BLOCK_RE.sub("", text).strip()
+
+
+def _build_cont_body(body, partial_text, mode, max_tokens_cap=24576):
+    """构造非流式补刀请求：强关思考、封顶正文预算、剥除开工提示。"""
+    b = copy.deepcopy(body)
+    b["stream"] = False
+    b.pop("stream_options", None)
+    b["chat_template_kwargs"] = {"enable_thinking": False}
+    b["enable_thinking"] = False
+    b["reasoning_budget_tokens"] = 512
+    if isinstance(b.get("max_tokens"), int) and b["max_tokens"] > int(max_tokens_cap):
+        b["max_tokens"] = int(max_tokens_cap)
+    msgs = list(b.get("messages") or [])
+    for m in msgs:
+        if isinstance(m, dict) and m.get("role") == "system":
+            c = m.get("content")
+            if isinstance(c, str) and WORKSTYLE_MARK in c:
+                m["content"] = _strip_workstyle(c)
+            elif isinstance(c, list):
+                for part in c:
+                    if isinstance(part, dict) and isinstance(part.get("text"), str) and WORKSTYLE_MARK in part["text"]:
+                        part["text"] = _strip_workstyle(part["text"])
+    if mode == "cut" and (partial_text or "").strip():
+        msgs += [
+            {"role": "assistant", "content": partial_text},
+            {"role": "user", "content": CONT_CUT_NUDGE},
+        ]
+        b.pop("tools", None)
+        b.pop("tool_choice", None)
+    else:
+        msgs += [{"role": "user", "content": CONT_EMPTY_NUDGE}]
+    b["messages"] = msgs
+    return b
+
+
+def _sse_chunk(cid, model, created, delta, finish):
+    pkt = {
+        "id": cid or "chatcmpl-gw",
+        "object": "chat.completion.chunk",
+        "created": created or int(time.time()),
+        "model": model or "",
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+    }
+    return b"data: " + json.dumps(pkt, ensure_ascii=False).encode("utf-8") + b"\n\n"
+
+
+def _tc_deltas(tools):
+    out = []
+    for i, tc in enumerate(tools or []):
+        fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+        name = fn.get("name") or tc.get("name") or "unknown_tool"
+        args = fn.get("arguments") if fn else tc.get("arguments")
+        if isinstance(args, (dict, list)):
+            args = json.dumps(args, ensure_ascii=False)
+        out.append({
+            "index": i,
+            "id": tc.get("id") or f"call_gw{i}",
+            "type": "function",
+            "function": {"name": name, "arguments": args or "{}"},
+        })
+    return out
+
+
+def _inject_usage_cost(usage_obj, bill_info):
+    if not isinstance(usage_obj, dict) or not isinstance(bill_info, dict):
+        return
+    usage_obj["cost"] = bill_info["cost_usd"]
+    usage_obj["cost_details"] = {
+        "currency": "CNY",
+        "standard": bill_info["standard"],
+        "tier": bill_info["tier"],
+        "cost_cny": bill_info["cost_cny"],
+        "cost_usd": bill_info["cost_usd"],
+        "cached_tokens": bill_info["cached_tokens"],
+        "miss_tokens": bill_info["miss_tokens"],
+    }
+
+
+# ============================================================
+#  12. HTTP 服务器与处理器
+# ============================================================
+class ExclusiveThreadingHTTPServer(ThreadingMixIn, HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = os.name != "nt"
+
+    def server_bind(self):
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            try:
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            except Exception:
+                pass
+        super().server_bind()
+
+
+class StrataGatewayServer(ExclusiveThreadingHTTPServer):
+    def __init__(self, server_address, handler_cls, node_cfg, profile, profiles_doc, base_dir=BASE_DIR):
+        self.base_dir = base_dir
+        self.node_cfg = node_cfg
+        self.profile = profile
+        self.profiles_doc = profiles_doc
+        net = node_cfg.get("network") or {}
+        mdl = node_cfg.get("model") or {}
+        gw = node_cfg.get("gateway") or {}
+        self.backend_host = str(net.get("backend_host", "127.0.0.1"))
+        self.backend_port = int(net.get("backend_port", 8083))
+        self.backend_api_key = str(net.get("backend_api_key", ""))
+        self.proto_translate = cm.resolve_protocol_translate(gw)
+        self.cont_enabled, self.cont_max_rounds = _resolve_cont_config(gw)
+        self.default_max_tokens = int((profile or {}).get("default_max_tokens") or 24576)
+        self.pruning_cfg = gw.get("pruning") or {}
+        self.heartbeat_s = _env_pos_float("STRATA_SSE_HEARTBEAT_S", net.get("sse_heartbeat_s", 5.0))
+        self.plugins = PluginHost(node_cfg, base_dir)
+        self.key_manager = KeyManager(os.path.join(base_dir, "config", "keys.local.json"))
+        self.gpu = GPUTelemetry()
+        self.billing = BillingTracker(os.path.join(RUNTIME_DIR, "billing_stats.json"), gw.get("billing"))
+        self.speed = SpeedTracker(os.path.join(RUNTIME_DIR, "speed_stats.json"))
+        self.queue = ConcurrencyQueue(
+            self.backend_host, self.backend_port,
+            backend_api_key=self.backend_api_key,
+            default_model=mdl.get("name") or mdl.get("id") or "local-model",
+            default_ctx=mdl.get("max_context", 131072),
+            queue_timeout_s=net.get("queue_timeout_s", 300.0),
+        )
+        self.difficulty = DifficultyEngine(profile, profiles_doc)
+        self.ctx_guard = ContextGuard(self.backend_host, self.backend_port, self.backend_api_key, self.pruning_cfg)
+        self.prefix_diag = PrefixDiagnostics()
+        self.mesh = cm.ClusterMesh(node_cfg, base_dir=base_dir)
+        self.runtime_lock = threading.Lock()
+        self.runtime_stats = {"guard_triggers": 0, "guard_saved_tokens": 0, "loop_soft": 0, "loop_hard": 0, "cont_rounds": 0}
+        self.auto_counts = {}
+        self.recent = []
+        super().__init__(server_address, handler_cls)
+
+    def local_cluster_status(self):
+        st = self.queue.get_dynamic_status(self.pruning_cfg)
+        spd = self.speed.summary()
+        return self.mesh.build_local_status(
+            backend_online=st["backend_online"],
+            is_idle=(not self.queue.is_busy()) and st["text_active"] == 0,
+            queue_length=st["queue_length"],
+            active_holder=st["active_holder"],
+            slot_ctx=st["slot_ctx"],
+            guard_redline=st["guard_threshold"],
+            decode_tps=spd.get("decode_last") or spd.get("decode_avg") or 0.0,
+            gpu_status=self.gpu.get_status(),
+        )
+
+    def record_recent(self, entry):
+        with self.runtime_lock:
+            self.recent.append(entry)
+            if len(self.recent) > 40:
+                self.recent = self.recent[-40:]
+            task = str(entry.get("task") or "")
+            if task.startswith("auto:"):
+                k = task[5:]
+                self.auto_counts[k] = self.auto_counts.get(k, 0) + 1
+
+
+class GatewayHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def _send_cors(self):
+        origin = self.headers.get("Origin") if getattr(self, "headers", None) else None
+        self.send_header("Access-Control-Allow-Origin", origin or "*")
+        if origin:
+            self.send_header("Access-Control-Allow-Credentials", "true")
+            self.send_header("Vary", "Origin")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        allow_h = "Content-Type, Authorization, x-api-key, api-key, anthropic-version, x-priority, x-task-type"
+        req_h = self.headers.get("Access-Control-Request-Headers") if getattr(self, "headers", None) else None
+        if req_h:
+            allow_h = ", ".join(dict.fromkeys([h.strip() for h in (allow_h + "," + req_h).split(",") if h.strip()]))
+        self.send_header("Access-Control-Allow-Headers", allow_h)
+
+    def _send_json(self, code, data):
+        raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self._send_cors()
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _send_error_json(self, code, msg):
+        self._send_json(code, {"error": {"message": msg, "type": "gateway_error", "code": code}})
+
+    def _send_sse_error(self, msg, code=503, proto="chat", wfile_lock=None):
+        if proto == "anthropic":
+            frame = f"event: error\ndata: {json.dumps({'type': 'error', 'error': {'type': 'overloaded_error', 'message': msg}}, ensure_ascii=False)}\n\n"
+        elif proto == "responses":
+            frame = f"event: error\ndata: {json.dumps({'type': 'error', 'code': 'gateway_error', 'message': msg}, ensure_ascii=False)}\n\n"
+        else:
+            frame = f"data: {json.dumps({'error': {'message': msg, 'type': 'gateway_error', 'code': code}}, ensure_ascii=False)}\n\ndata: [DONE]\n\n"
+        raw = frame.encode("utf-8")
+        try:
+            if wfile_lock:
+                with wfile_lock:
+                    self.wfile.write(raw)
+                    self.wfile.flush()
+            else:
+                self.wfile.write(raw)
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+
+    def _auth(self):
+        client_ip = self.client_address[0] if self.client_address else ""
+        _, shdr = extract_client_session_id(self.headers)
+        ok, kid, kname = self.server.key_manager.authenticate(self.headers, client_ip, session_hdr_name=shdr)
+        if not ok:
+            self._send_error_json(401, kname)
+            return None
+        origin_client = (self.headers.get("X-Strata-Origin-Client") or "").strip()
+        origin_node = (self.headers.get("X-Strata-Origin-Node") or "").strip()
+        if origin_client and origin_node:
+            kname = f"{origin_client} (来自{origin_node})"
+        return kid, kname
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self._send_cors()
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_GET(self):
+        srv = self.server
+        parsed = urlparse(self.path)
+        path = parsed.path.rstrip("/") or "/"
+
+        if path in ("/health", "/api/health", "/ping"):
+            st = srv.queue.get_dynamic_status(srv.pruning_cfg)
+            self._send_json(200, {
+                "status": "ok", "service": "strata-gateway",
+                "node_id": srv.node_cfg.get("node_id"), "backend_up": st["backend_online"],
+                "model": st["model_name"], "core_sha256": srv.mesh.core_sha256,
+            })
+            return
+
+        if path == "/api/cluster/status":
+            client_ip = self.client_address[0] if self.client_address else ""
+            has_mesh_hdr = any(self.headers.get(h) for h in ("X-Cluster-ID", "X-Cluster-Token", "X-Strata-Hop"))
+            if not _is_local_ip(client_ip) or has_mesh_hdr:
+                ok_c, code_c, msg_c = srv.mesh.verify_cluster_headers(self.headers)
+                if not ok_c:
+                    LOG.write_line("gateway", f"[CLUSTER-AUTH] 拒绝 /api/cluster/status from={client_ip} code={code_c}")
+                    self._send_json(403, {"error": {"code": code_c, "message": msg_c}})
+                    return
+            self._send_json(200, srv.local_cluster_status())
+            return
+
+        if path == "/api/cluster/mesh":
+            client_ip = self.client_address[0] if self.client_address else ""
+            if not _is_local_ip(client_ip):
+                ok_c, code_c, msg_c = srv.mesh.verify_cluster_headers(self.headers)
+                if not ok_c:
+                    LOG.write_line("gateway", f"[CLUSTER-AUTH] 拒绝 /api/cluster/mesh from={client_ip} code={code_c}")
+                    self._send_json(403, {"error": {"code": code_c, "message": msg_c}})
+                    return
+            self._send_json(200, srv.mesh.build_mesh_snapshot(srv.local_cluster_status()))
+            return
+
+        if path == "/dashboard":
+            html_txt = render_dashboard_html(
+                node_id=srv.node_cfg.get("node_id", "local-node"),
+                node_role=srv.node_cfg.get("node_role", "follower"),
+                backend_url=f"http://127.0.0.1:{srv.backend_port}",
+            ).encode("utf-8")
+            self.send_response(200)
+            self._send_cors()
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(html_txt)))
+            self.end_headers()
+            self.wfile.write(html_txt)
+            return
+
+        if path == "/api/ports":
+            st = srv.queue.get_dynamic_status(srv.pruning_cfg)
+            port_l = int((srv.node_cfg.get("network") or {}).get("listen_port", 8081))
+            ports = [
+                {"port": port_l, "name": "统一网关", "online": True, "role": "三协议入口 / 调度 / 集群 Mesh", "endpoint": f"http://127.0.0.1:{port_l}/v1"},
+                {"port": srv.backend_port, "name": "推理引擎", "online": st["backend_online"], "role": f"模型 {st['model_name']}", "endpoint": f"http://127.0.0.1:{srv.backend_port}/v1"},
+            ]
+            self._send_json(200, {"ports": ports})
+            return
+
+        if path in ("/v1/models", "/models"):
+            if self._auth() is None:
+                return
+            st = srv.queue.get_dynamic_status(srv.pruning_cfg)
+            mdl = srv.node_cfg.get("model") or {}
+            vis_en = bool(((srv.node_cfg.get("engine") or {}).get("vision") or {}).get("enabled", False))
+            payload = srv.mesh.build_models_payload(
+                local_model_id=mdl.get("local_model_id") or st["model_name"],
+                local_ctx=st["slot_ctx"] or mdl.get("max_context", 131072),
+                virtual_profiles=srv.profiles_doc.get("virtual_profiles"),
+                vision_enabled=vis_en,
+                backend_online=st["backend_online"],
+            )
+            self._send_json(200, payload)
+            return
+
+        if path == "/api/gate":
+            if self._auth() is None:
+                return
+            self._send_json(200, {"gate": srv.queue.snapshot()})
+            return
+
+        if path in ("/api/speed", "/v1/api/speed"):
+            if self._auth() is None:
+                return
+            self._send_json(200, {"status": "ok", "speed_today": srv.speed.summary()})
+            return
+
+        if path in ("/v1/stats", "/stats", "/v1/billing", "/billing"):
+            if self._auth() is None:
+                return
+            today = time.strftime("%Y-%m-%d")
+            month = today[:7]
+            bill_all = srv.billing.snapshot_all()
+            m_sum = srv.billing.summary(start_date=f"{month}-01", end_date=f"{month}-31")
+            tier, pmeta = srv.billing.pricing_meta()
+            lstat = srv.local_cluster_status()
+            conc = srv.queue.get_dynamic_status(srv.pruning_cfg)
+            with srv.runtime_lock:
+                rt = dict(srv.runtime_stats)
+                ac = dict(srv.auto_counts)
+                rec = list(reversed(srv.recent[-25:]))
+            self._send_json(200, {
+                "status": "ok", "today": today, "month": month,
+                "model_family": (srv.node_cfg.get("_meta") or {}).get("model_family"),
+                "git_commit": lstat["git_commit"], "git_dirty": lstat["git_dirty"],
+                "core_sha256": lstat["core_sha256"],
+                "pricing_standard": pmeta["standard"], "active_tier": tier,
+                "billing_today": bill_all.get(today, {}), "billing_month": m_sum,
+                "billing_all": bill_all, "speed_today": srv.speed.summary(today),
+                "gpu": srv.gpu.get_status(), "concurrency": conc,
+                "strata_metrics": srv.queue.get_strata_metrics(),
+                "runtime": rt, "auto_spec": srv.profile.get("auto_spec") or {},
+                "auto_counts": ac, "recent_requests": rec,
+                "mesh": srv.mesh.build_mesh_snapshot(lstat),
+            })
+            return
+
+        if path in ("/user/balance", "/v1/user/balance"):
+            auth = self._auth()
+            if auth is None:
+                return
+            kid, kname = auth
+            tot = srv.billing.summary(key_id=kid)
+            q_cny, q_usd = srv.key_manager.get_quota(kid, srv.billing.default_quota_cny, srv.billing.default_quota_usd)
+            tier, _ = srv.billing.current_pricing()
+            self._send_json(200, {
+                "is_available": True,
+                "balance_infos": [
+                    {"currency": "CNY", "total_balance": f"{max(0.0, q_cny - tot['cost_cny']):.4f}", "granted_balance": f"{q_cny:.4f}", "topped_up_balance": "0.0000"},
+                    {"currency": "USD", "total_balance": f"{max(0.0, q_usd - tot['cost_usd']):.4f}", "granted_balance": f"{q_usd:.4f}", "topped_up_balance": "0.0000"},
+                ],
+                "strata_meta": {"key": kid, "name": kname, "standard": srv.billing.standard, "tier": tier, "used_cny": tot["cost_cny"], "used_usd": tot["cost_usd"]},
+            })
+            return
+
+        if path in ("/v1/dashboard/billing/subscription", "/dashboard/billing/subscription"):
+            auth = self._auth()
+            if auth is None:
+                return
+            _, q_usd = srv.key_manager.get_quota(auth[0], srv.billing.default_quota_cny, srv.billing.default_quota_usd)
+            self._send_json(200, {"object": "billing_subscription", "has_payment_method": True, "soft_limit_usd": q_usd, "hard_limit_usd": q_usd, "access_until": 2524608000})
+            return
+
+        if path in ("/v1/dashboard/billing/usage", "/dashboard/billing/usage"):
+            auth = self._auth()
+            if auth is None:
+                return
+            qs = parse_qs(parsed.query)
+            s = srv.billing.summary(key_id=auth[0], start_date=(qs.get("start_date") or [None])[0], end_date=(qs.get("end_date") or [None])[0])
+            self._send_json(200, {"object": "list", "daily_costs": [{"timestamp": d["timestamp"], "line_items": d["line_items"]} for d in s["daily_costs"]], "total_usage": round(s["cost_usd"] * 100.0, 4)})
+            return
+
+        if path in ("/v1/auth/key", "/auth/key"):
+            auth = self._auth()
+            if auth is None:
+                return
+            today = time.strftime("%Y-%m-%d")
+            tot = srv.billing.summary(key_id=auth[0])
+            day_s = srv.billing.summary(key_id=auth[0], start_date=today, end_date=today)
+            _, q_usd = srv.key_manager.get_quota(auth[0], srv.billing.default_quota_cny, srv.billing.default_quota_usd)
+            self._send_json(200, {"data": {"label": auth[1], "usage": tot["cost_usd"], "usage_daily": day_s["cost_usd"], "limit": q_usd, "limit_remaining": round(max(0.0, q_usd - tot["cost_usd"]), 6)}})
+            return
+
+        if path in ("/v1/credits", "/credits"):
+            auth = self._auth()
+            if auth is None:
+                return
+            tot = srv.billing.summary(key_id=auth[0])
+            _, q_usd = srv.key_manager.get_quota(auth[0], srv.billing.default_quota_cny, srv.billing.default_quota_usd)
+            self._send_json(200, {"data": {"total_credits": q_usd, "total_usage": tot["cost_usd"]}})
+            return
+
+        self._send_error_json(404, f"Unknown endpoint: {path}")
+
+    def _read_body(self):
+        clen = int(self.headers.get("Content-Length") or "0")
+        if clen > 100 * 1024 * 1024:
+            raise ValueError("Payload too large (>100MB)")
+        return self.rfile.read(clen) if clen > 0 else b""
+
+    def _proxy_to_peer(self, peer, raw_body, key_name, rewrite_model="", mode="explicit"):
+        srv = self.server
+        if rewrite_model and raw_body:
+            try:
+                obj = json.loads(raw_body.decode("utf-8"))
+                if isinstance(obj, dict):
+                    obj["model"] = rewrite_model
+                    raw_body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            except Exception:
+                pass
+        u = urlparse(peer["url"])
+        host, port = u.hostname, u.port or (443 if u.scheme == "https" else 80)
+        headers = {
+            "Content-Type": self.headers.get("Content-Type", "application/json"),
+            "Content-Length": str(len(raw_body)),
+            "X-Strata-Hop": "1",
+            "X-Strata-Origin-Node": srv.node_cfg.get("display_name") or srv.node_cfg.get("node_id"),
+            "X-Strata-Origin-Client": key_name,
+        }
+        headers.update(srv.mesh.build_outbound_headers(peer))
+        if peer.get("api_key"):
+            headers["Authorization"] = f"Bearer {peer['api_key']}"
+        for sh in _PASS_SESSION_HEADERS:
+            if self.headers.get(sh):
+                headers[sh] = self.headers[sh]
+        conn = resp = None
+        try:
+            srv.mesh.mark_dispatched(peer["node_id"])
+            conn = (http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection)(host, port, timeout=600)
+            conn.request("POST", self.path, body=raw_body, headers=headers)
+            resp = conn.getresponse()
+            srv.mesh.record_peer_result(peer["node_id"], resp.status < 500)
+            LOG.write_line("main", f"[PEER:{mode}] {key_name} -> {peer['node_id']} {self.path} status={resp.status}")
+            self.send_response(resp.status)
+            self._send_cors()
+            self.send_header("Content-Type", resp.getheader("Content-Type") or "application/json; charset=utf-8")
+            clen = resp.getheader("Content-Length")
+            if clen:
+                self.send_header("Content-Length", clen)
+            else:
+                self.send_header("Connection", "close")
+                self.close_connection = True
+            self.send_header("X-Strata-Route", f"{mode}:{peer['node_id']}")
+            self.end_headers()
+            while True:
+                chunk = resp.read(4096)
+                if not chunk:
+                    break
+                try:
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    break
+        except Exception as e:
+            srv.mesh.record_peer_result(peer["node_id"], False, str(e))
+            if not getattr(self.wfile, "closed", False):
+                try:
+                    self._send_error_json(502, f"Peer {peer['node_id']} ({peer['url']}) 不可达: {e}")
+                except Exception:
+                    pass
+        finally:
+            for obj in (resp, conn):
+                try:
+                    if obj is not None:
+                        obj.close()
+                except Exception:
+                    pass
+
+    def do_POST(self):
+        t0 = time.time()
+        srv = self.server
+        # 任何携带跨机标识或跳数头的 POST 请求，必须先通过恒定时间 cluster_id + secret 双向校验
+        if any(self.headers.get(h) for h in ("X-Strata-Hop", "X-Cluster-ID", "X-Cluster-Token", "X-Strata-Origin-Node")):
+            ok_c, code_c, msg_c = srv.mesh.verify_cluster_headers(self.headers)
+            if not ok_c:
+                cip = self.client_address[0] if self.client_address else ""
+                LOG.write_line("gateway", f"[CLUSTER-AUTH] 拒绝跨机 POST {self.path} from={cip} code={code_c}")
+                self._send_json(403, {"error": {"code": code_c, "message": msg_c}})
+                return
+        auth = self._auth()
+        if auth is None:
+            return
+        kid, kname = auth
+        path = urlparse(self.path).path.rstrip("/") or "/"
+        # 兼容 /v1/v1/* 错误前缀
+        if path.startswith("/v1/v1/"):
+            path = path[3:]
+        if path not in ("/v1/chat/completions", "/chat/completions", "/v1/messages", "/v1/messages/count_tokens", "/v1/responses", "/responses", "/v1/completions"):
+            self._send_error_json(404, f"Unknown POST endpoint: {path}")
+            return
+        try:
+            raw_body = self._read_body()
+            body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+        except Exception as e:
+            self._send_error_json(400, f"Invalid JSON body: {e}")
+            return
+        if not isinstance(body, dict):
+            self._send_error_json(400, "Request body must be a JSON object")
+            return
+
+        # count_tokens 直通
+        if path == "/v1/messages/count_tokens":
+            self._forward_raw_simple(path, raw_body)
+            return
+
+        proto = "anthropic" if path == "/v1/messages" else ("responses" if path.endswith("/responses") else "chat")
+        req_model = str(body.get("model") or "")
+        is_stream = bool(body.get("stream", False))
+
+        # 插件按需处理（缺失静默跳过）
+        if proto == "responses" and srv.plugins.zcode_translate_responses:
+            try:
+                body = srv.plugins.zcode_translate_responses(body)
+            except Exception:
+                pass
+        elif proto == "chat" and srv.plugins.hermes_is_chat and srv.plugins.hermes_translate_system:
+            try:
+                if srv.plugins.hermes_is_chat(body):
+                    body = srv.plugins.hermes_translate_system(body)
+            except Exception:
+                pass
+        if srv.plugins.hermes_tools_zh and proto == "chat":
+            srv.plugins.apply_hermes_tools(body)
+        if srv.plugins.personal_memory and proto == "chat":
+            msgs = body.get("messages") or []
+            last_u = next((_extract_text(m.get("content")) for m in reversed(msgs) if isinstance(m, dict) and m.get("role") == "user"), "")
+            mem = srv.plugins.memory_context(last_u[-2000:])
+            if mem:
+                sys_m = next((m for m in msgs if isinstance(m, dict) and m.get("role") == "system"), None)
+                if sys_m:
+                    sys_m["content"] = f"{mem}\n\n{_extract_text(sys_m.get('content'))}"
+                else:
+                    msgs.insert(0, {"role": "system", "content": mem})
+
+        # 估算与多机路由决策
+        est_tok = srv.ctx_guard.estimate(body, is_responses=(proto == "responses"))
+        slot_ctx = srv.queue.get_current_slot_ctx()
+        local_redline, _ = cm.calc_context_guard_thresholds(slot_ctx, srv.pruning_cfg, is_responses=(proto == "responses"))
+        has_img = payload_has_images(body)
+        route = srv.mesh.resolve_route(
+            requested_model=req_model,
+            est_tokens=est_tok,
+            has_images=has_img,
+            local_busy=srv.queue.is_busy(),
+            local_guard_redline=local_redline,
+            local_family=(srv.node_cfg.get("_meta") or {}).get("model_family", ""),
+            is_hot_session=(est_tok >= srv.mesh.affinity_hot_tokens and len(body.get("messages") or body.get("input") or []) >= 6),
+            has_hop_header=bool(self.headers.get("X-Strata-Hop")),
+        )
+        if route["action"] == "reject_loop":
+            self._send_error_json(508, route["reason"])
+            return
+        if route["action"] == "peer":
+            peer = route["peer"]
+            if route["mode"] == "explicit" and (not peer["online"] or peer["breaker"]["state"] == "Open"):
+                self._send_error_json(503, f"目标节点 {peer['node_id']} 当前离线或熔断打开")
+                return
+            self._proxy_to_peer(peer, raw_body, kname, rewrite_model=route.get("rewrite_model", ""), mode=route["mode"])
+            return
+
+        # 协议翻译开关（默认 0.1.94 原生三协议直通）
+        translated_from = None
+        target_path = path
+        active_model = srv.queue.get_active_model_name()
+        if proto == "anthropic" and srv.proto_translate.get("anthropic"):
+            body = translate_anthropic_to_openai(body, active_model)
+            target_path = "/v1/chat/completions"
+            translated_from = "anthropic"
+        elif proto == "responses" and srv.proto_translate.get("responses"):
+            body = translate_responses_to_openai(body, active_model)
+            target_path = "/v1/chat/completions"
+            translated_from = "responses"
+        else:
+            body["model"] = active_model
+
+        # 工具清洗
+        sanitized_n = 0
+        if body.get("tools"):
+            body["tools"], sanitized_n = sanitize_tools(body["tools"])
+
+        # 会话停放 ID 与前缀指纹
+        client_sid, _ = extract_client_session_id(self.headers)
+        conv_sid = compute_conv_id(body.get("messages"), body.get("input"), body.get("instructions"), key_name=kname)
+        upstream_sid = client_sid or f"gw-{conv_sid}"
+
+        # 死循环断路器（合体：四路 + 软折叠/写盘 shell 豁免）
+        if target_path in ("/v1/chat/completions", "/chat/completions", "/v1/messages"):
+            msgs = body.get("messages") or []
+            msgs, _sq, soft_hit, _swhy, hard_hit, hwhy = preprocess_agent_loop_breaker(msgs)
+            body["messages"] = msgs
+            if soft_hit:
+                with srv.runtime_lock:
+                    srv.runtime_stats["loop_soft"] += 1
+            if hard_hit:
+                with srv.runtime_lock:
+                    srv.runtime_stats["loop_hard"] += 1
+                self._send_error_json(409, f"死循环断路器硬熔断: {hwhy}")
+                return
+            loop_block = int(os.environ.get("STRATA_LOOP_BLOCK", "0"))
+            _sig, exact_n = detect_tool_loop(msgs)
+            _nm, name_n = detect_tool_name_loop(msgs)
+            txt_n, _snip, _var = detect_assistant_text_loop(msgs)
+            if exact_n >= 3 or name_n >= 8 or txt_n >= 3:
+                with srv.runtime_lock:
+                    srv.runtime_stats["loop_soft"] += 1
+                LOG.write_line("gateway", f"[LOOP] sid={upstream_sid} exact={exact_n} name={name_n} text_rep={txt_n}")
+                if loop_block > 0 and (exact_n >= loop_block or txt_n >= max(4, loop_block - 1)):
+                    with srv.runtime_lock:
+                        srv.runtime_stats["loop_hard"] += 1
+                    self._send_error_json(409, f"检测到重复循环 (exact={exact_n}, text_rep={txt_n})")
+                    return
+        elif proto == "responses":
+            rg = detect_responses_loop_guards(body.get("input"))
+            if rg["exact"][1] >= 3 or rg["error"][1] >= 3 or rg["text"][0] >= 3:
+                with srv.runtime_lock:
+                    srv.runtime_stats["loop_soft"] += 1
+                LOG.write_line("gateway", f"[LOOP-RESP] sid={upstream_sid} {rg}")
+
+        # 自适应难度分级 + 思考/输出解耦
+        task_label, adapt_meta = srv.difficulty.apply(
+            body, task_header=self.headers.get("X-Task-Type", ""),
+            requested_model=req_model, key_name=kname, sid=upstream_sid,
+        )
+        prio = resolve_priority(kid, self.headers, req_model, srv.key_manager, srv.profiles_doc.get("virtual_profiles"))
+
+        # 异构上下文自适应防爆修剪
+        guard_triggered, guard_saved = False, 0
+        if "messages" in body:
+            body, guard_triggered, guard_saved = srv.ctx_guard.enforce(body, slot_ctx, is_responses=(proto == "responses"))
+            if guard_triggered:
+                with srv.runtime_lock:
+                    srv.runtime_stats["guard_triggers"] += 1
+                    srv.runtime_stats["guard_saved_tokens"] += guard_saved
+            decouple_thinking_output(body, slot_ctx, est_tok, adapt_meta, srv.pruning_cfg, prio=prio)
+
+        fp_info, _div = srv.prefix_diag.fingerprint(body, upstream_sid, target_path)
+        has_tools = bool(body.get("tools"))
+        send_bytes = json.dumps(body, ensure_ascii=False).encode("utf-8")
+
+        # 单槽排队 + 全阶段保活 + 断连秒摘除
+        wfile_lock = threading.Lock()
+        cancel_ev = threading.Event()
+        hb_stop = threading.Event()
+        last_write = [time.monotonic()]
+        sse_sent = False
+        anth_started = [False]
+        client_gone = [False]
+        upstream_ref = {"conn": None, "resp": None}
+        up_lock = threading.Lock()
+        hb_thread = None
+        acquired = False
+
+        def _abort_upstream():
+            with up_lock:
+                r_o, c_o = upstream_ref["resp"], upstream_ref["conn"]
+                sock = getattr(c_o, "sock", None) if c_o else None
+            if sock:
+                for fn in (lambda: sock.shutdown(socket.SHUT_RDWR), sock.close):
+                    try:
+                        fn()
+                    except Exception:
+                        pass
+            for o in (r_o, c_o):
+                try:
+                    if o:
+                        o.close()
+                except Exception:
+                    pass
+
+        def _hb_loop():
+            poll_s = min(0.25, max(0.05, srv.heartbeat_s / 10.0))
+            while not hb_stop.is_set() and not cancel_ev.is_set():
+                hb_stop.wait(poll_s)
+                if hb_stop.is_set() or cancel_ev.is_set():
+                    break
+                if (time.monotonic() - last_write[0]) < srv.heartbeat_s:
+                    continue
+                with wfile_lock:
+                    if hb_stop.is_set() or cancel_ev.is_set() or client_gone[0]:
+                        break
+                    if (time.monotonic() - last_write[0]) < srv.heartbeat_s:
+                        continue
+                    ping = (b'event: ping\ndata: {"type":"ping"}\n\n' if (proto == "anthropic" and anth_started[0]) else b": strata-keepalive\n\n")
+                    try:
+                        self.wfile.write(ping)
+                        self.wfile.flush()
+                        last_write[0] = time.monotonic()
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        client_gone[0] = True
+                        cancel_ev.set()
+                        break
+            if cancel_ev.is_set():
+                _abort_upstream()
+
+        try:
+            if is_stream:
+                try:
+                    self.send_response(200)
+                    self._send_cors()
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("X-Accel-Buffering", "no")
+                    self.send_header("Connection", "close")
+                    self.close_connection = True
+                    self.end_headers()
+                    sse_sent = True
+                    with wfile_lock:
+                        self.wfile.write(b": strata-gateway queued\n\n")
+                        self.wfile.flush()
+                        last_write[0] = time.monotonic()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    return
+                hb_thread = threading.Thread(target=_hb_loop, daemon=True)
+                hb_thread.start()
+
+            if not srv.queue.acquire(
+                priority=prio, label=kname, key_id=kid,
+                cancel_event=cancel_ev,
+                client_sock=None if is_stream else getattr(self, "connection", None),
+            ):
+                if cancel_ev.is_set() or client_gone[0]:
+                    return
+                hb_stop.set()
+                if hb_thread:
+                    hb_thread.join(timeout=1.0)
+                    hb_thread = None
+                msg = f"排队超时 ({srv.queue.queue_timeout_s:.0f}s)"
+                if sse_sent:
+                    self._send_sse_error(msg, 503, proto=proto, wfile_lock=wfile_lock)
+                else:
+                    self._send_error_json(503, msg)
+                return
+            acquired = True
+            if cancel_ev.is_set() or client_gone[0]:
+                return
+
+            up_hdrs = {
+                "Content-Type": "application/json",
+                "Content-Length": str(len(send_bytes)),
+                "x-session-id": upstream_sid,
+            }
+            if srv.backend_api_key:
+                up_hdrs["Authorization"] = f"Bearer {srv.backend_api_key}"
+            if self.headers.get("anthropic-version"):
+                up_hdrs["anthropic-version"] = self.headers["anthropic-version"]
+
+            t_up = time.time()
+            conn = http.client.HTTPConnection(srv.backend_host, srv.backend_port, timeout=600)
+            conn.connect()
+            with up_lock:
+                upstream_ref["conn"] = conn
+            conn.request("POST", target_path, body=send_bytes, headers=up_hdrs)
+            resp = conn.getresponse()
+            with up_lock:
+                upstream_ref["resp"] = resp
+
+            if resp.status != 200:
+                err_raw = resp.read().decode("utf-8", errors="replace")[:1000]
+                hb_stop.set()
+                if hb_thread:
+                    hb_thread.join(timeout=1.0)
+                    hb_thread = None
+                if sse_sent:
+                    self._send_sse_error(f"上游 {resp.status}: {err_raw}", resp.status, proto=proto, wfile_lock=wfile_lock)
+                else:
+                    self._send_error_json(resp.status, err_raw)
+                return
+
+            if is_stream:
+                # 仅对 OpenAI Chat Completions 原生流式且无 tools 声明启用尾部暂扣与自动补刀
+                use_stream_cont = (proto == "chat" and translated_from is None and not has_tools)
+                if use_stream_cont:
+                    st_res = self._stream_chat_with_continuation(
+                        resp=resp, body=body, upstream_sid=upstream_sid,
+                        t_up=t_up, est_tok=est_tok,
+                        guard_triggered=guard_triggered, guard_saved=guard_saved,
+                        has_tools=has_tools, wfile_lock=wfile_lock,
+                        last_write=last_write, cancel_ev=cancel_ev,
+                        client_gone=client_gone, abort_upstream=_abort_upstream,
+                        cont_enabled=srv.cont_enabled, cont_max_rounds=srv.cont_max_rounds,
+                        max_tokens_cap=srv.default_max_tokens,
+                    )
+                    acquired = st_res["acquired"]
+                    p_tok, c_tok, cac_tok = st_res["p_tok"], st_res["c_tok"], st_res["cac_tok"]
+                    cont_prompt, cont_rounds = st_res["cont_prompt"], st_res["cont_rounds"]
+                    ttft_ms = st_res["ttft_ms"]
+                    main_compl_t, t_stream_end = st_res["main_compl_t"], st_res["t_stream_end"]
+                    tot_ms = int((time.time() - t0) * 1000)
+                    srv.ctx_guard.calibrate(est_tok, p_tok)
+                    srv.prefix_diag.check_cache_cliff(upstream_sid, p_tok, cac_tok, fp_info)
+                    bill_p = p_tok + cont_prompt
+                    bill_c = min(bill_p, cac_tok + cont_prompt)
+                    srv.billing.record(kid, kname, bill_p, c_tok, cached_tok=bill_c, images=1 if has_img else 0)
+                    # Decode 速度只统计纯净主流式阶段，绝不被补刀耗时污染
+                    dec_s = max(0.05, t_stream_end - (t_up + ((ttft_ms or 0) / 1000.0)))
+                    tps = round(main_compl_t / dec_s, 1) if main_compl_t >= 8 else 0.0
+                    if tps > 0:
+                        srv.speed.record(decode_tps=tps, decode_tok=main_compl_t, decode_sec=dec_s)
+                    status_str = f"OK(cont={cont_rounds})" if cont_rounds else ("ABORT" if st_res["aborted"] else "OK")
+                    srv.record_recent({"t": time.strftime("%H:%M:%S"), "key": kid, "client_name": kname, "route": "local", "task": task_label, "prompt_tokens": p_tok, "completion_tokens": c_tok, "cached_tokens": cac_tok, "trimmed": guard_triggered, "ttft": f"{ttft_ms}ms" if ttft_ms is not None else "-", "tps": f"{tps:.1f}" if tps else "-", "ms": tot_ms, "status": status_str})
+                else:
+                    ttft_ms = None
+                    p_tok = c_tok = cac_tok = 0
+                    buf = b""
+                    while not cancel_ev.is_set():
+                        chunk = resp.read(4096)
+                        if not chunk:
+                            break
+                        if ttft_ms is None:
+                            ttft_ms = int((time.time() - t_up) * 1000)
+                        buf += chunk
+                        if proto == "anthropic" and b"message_start" in buf:
+                            anth_started[0] = True
+                        while b"\n\n" in buf:
+                            evt, buf = buf.split(b"\n\n", 1)
+                            out_evt = self._process_sse_event(evt, guard_triggered, guard_saved, has_tools, translated_from)
+                            with wfile_lock:
+                                try:
+                                    self.wfile.write(out_evt + b"\n\n")
+                                    self.wfile.flush()
+                                    last_write[0] = time.monotonic()
+                                except (BrokenPipeError, ConnectionResetError, OSError):
+                                    client_gone[0] = True
+                                    cancel_ev.set()
+                                    break
+                            for ln in evt.decode("utf-8", errors="ignore").splitlines():
+                                if ln.startswith("data:") and ln[5:].strip().startswith("{"):
+                                    try:
+                                        j = json.loads(ln[5:].strip())
+                                        u = j.get("usage") or ((j.get("message") or {}).get("usage"))
+                                        if isinstance(u, dict):
+                                            p_tok = int(u.get("prompt_tokens") or u.get("input_tokens") or p_tok)
+                                            c_tok = int(u.get("completion_tokens") or u.get("output_tokens") or c_tok)
+                                            ptd = u.get("prompt_tokens_details") or {}
+                                            cac_tok = int(ptd.get("cached_tokens") or u.get("cache_read_input_tokens") or cac_tok)
+                                    except Exception:
+                                        pass
+                        if client_gone[0]:
+                            break
+                    if buf and not client_gone[0]:
+                        with wfile_lock:
+                            try:
+                                self.wfile.write(buf)
+                                self.wfile.flush()
+                            except Exception:
+                                pass
+                    tot_ms = int((time.time() - t0) * 1000)
+                    srv.ctx_guard.calibrate(est_tok, p_tok)
+                    srv.prefix_diag.check_cache_cliff(upstream_sid, p_tok, cac_tok, fp_info)
+                    srv.billing.record(kid, kname, p_tok, c_tok, cached_tok=cac_tok, images=1 if has_img else 0)
+                    dec_s = max(0.05, (time.time() - t_up) - ((ttft_ms or 0) / 1000.0))
+                    tps = round(c_tok / dec_s, 1) if c_tok >= 8 else 0.0
+                    if tps > 0:
+                        srv.speed.record(decode_tps=tps, decode_tok=c_tok, decode_sec=dec_s)
+                    srv.record_recent({"t": time.strftime("%H:%M:%S"), "key": kid, "client_name": kname, "route": "local", "task": task_label, "prompt_tokens": p_tok, "completion_tokens": c_tok, "cached_tokens": cac_tok, "trimmed": guard_triggered, "ttft": f"{ttft_ms}ms" if ttft_ms is not None else "-", "tps": f"{tps:.1f}" if tps else "-", "ms": tot_ms, "status": "OK"})
+            else:
+                raw_resp = resp.read()
+                data = json.loads(raw_resp.decode("utf-8", errors="replace"))
+                # 非流式补刀（与流式补刀共用判定、拼接与让路保序逻辑）
+                cont_rounds = 0
+                cont_prompt = 0
+                if target_path.endswith("/chat/completions") and isinstance(data, dict) and not has_tools:
+                    mt = int(body.get("max_tokens") or 0)
+                    while cont_rounds < srv.cont_max_rounds:
+                        ch0 = (data.get("choices") or [{}])[0]
+                        msg0 = ch0.get("message") or {}
+                        fin0 = ch0.get("finish_reason")
+                        content0 = msg0.get("content") or ""
+                        tcs0 = msg0.get("tool_calls") or []
+                        u0 = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+                        mode = _needs_cont(fin0, content0, bool(tcs0), int(u0.get("completion_tokens") or 0), mt, enabled=srv.cont_enabled)
+                        if not mode:
+                            break
+                        _abort_upstream()
+                        if not srv.queue.yield_slot(cancel_event=cancel_ev, client_sock=getattr(self, "connection", None)):
+                            acquired = False
+                            break
+                        cont_rounds += 1
+                        with srv.runtime_lock:
+                            srv.runtime_stats["cont_rounds"] += 1
+                        cb = _build_cont_body(body, content0, mode, max_tokens_cap=srv.default_max_tokens)
+                        c_data = self._call_backend_sync("/v1/chat/completions", cb, upstream_sid)
+                        if not c_data:
+                            break
+                        c_ch = (c_data.get("choices") or [{}])[0]
+                        c_msg = c_ch.get("message") or {}
+                        c_text = c_msg.get("content") or ""
+                        c_tools = c_msg.get("tool_calls") or []
+                        c_u = c_data.get("usage") if isinstance(c_data.get("usage"), dict) else {}
+                        msg0["content"] = _stitch(content0, c_text)
+                        if c_tools:
+                            msg0["tool_calls"] = c_tools
+                            ch0["finish_reason"] = "tool_calls"
+                        else:
+                            c_compl = int(c_u.get("completion_tokens") or 0)
+                            ch0["finish_reason"] = "length" if (mt and c_compl >= mt - 2) else "stop"
+                        if isinstance(data.get("usage"), dict):
+                            data["usage"]["completion_tokens"] = int(data["usage"].get("completion_tokens") or 0) + int(c_u.get("completion_tokens") or 0)
+                            data["usage"]["total_tokens"] = int(data["usage"].get("prompt_tokens") or 0) + int(data["usage"]["completion_tokens"])
+                        cont_prompt += int(c_u.get("prompt_tokens") or 0)
+                        if c_tools or not c_text or _looks_done(msg0["content"]):
+                            break
+                # 假 <tool_call> 消毒（无 tools 时）
+                if not has_tools and isinstance(data, dict) and data.get("choices"):
+                    m0 = data["choices"][0].get("message") or {}
+                    if isinstance(m0.get("content"), str):
+                        cleaned, changed = strip_fake_tool_xml(m0["content"])
+                        if changed:
+                            m0["content"] = cleaned
+                if isinstance(data, dict) and isinstance(data.get("usage"), dict):
+                    u = data["usage"]
+                    p_tok = int(u.get("prompt_tokens") or u.get("input_tokens") or 0)
+                    c_tok = int(u.get("completion_tokens") or u.get("output_tokens") or 0)
+                    cac_tok = int((u.get("prompt_tokens_details") or {}).get("cached_tokens") or u.get("cache_read_input_tokens") or 0)
+                    srv.ctx_guard.calibrate(est_tok, p_tok)
+                    srv.prefix_diag.check_cache_cliff(upstream_sid, p_tok, cac_tok, fp_info)
+                    bill_p = p_tok + cont_prompt
+                    bill_c = min(bill_p, cac_tok + cont_prompt)
+                    bill_info = srv.billing.record(kid, kname, bill_p, c_tok, cached_tok=bill_c, images=1 if has_img else 0)
+                    _inject_usage_cost(u, bill_info)
+                    data["usage"] = adjust_usage_for_client(u, guard_triggered, guard_saved)
+                    tot_ms = int((time.time() - t0) * 1000)
+                    srv.record_recent({"t": time.strftime("%H:%M:%S"), "key": kid, "client_name": kname, "route": "local", "task": task_label, "prompt_tokens": p_tok, "completion_tokens": c_tok, "cached_tokens": cac_tok, "trimmed": guard_triggered, "ttft": "-", "tps": "-", "ms": tot_ms, "status": f"OK(cont={cont_rounds})" if cont_rounds else "OK"})
+                if translated_from == "anthropic":
+                    data = translate_openai_to_anthropic(data, req_model or active_model)
+                elif translated_from == "responses":
+                    data = translate_openai_to_responses(data, req_model or active_model)
+                self._send_json(200, data)
+        except Exception as e:
+            LOG.write_line("gateway", f"[ERROR] {path} {type(e).__name__}: {e}")
+            if sse_sent:
+                self._send_sse_error(f"网关异常: {e}", 502, proto=proto, wfile_lock=wfile_lock)
+            elif not getattr(self.wfile, "closed", False):
+                try:
+                    self._send_error_json(502, f"网关异常: {e}")
+                except Exception:
+                    pass
+        finally:
+            # 必须先停止心跳线程并 join(1.0s)，再释放槽位和关闭上游
+            hb_stop.set()
+            if hb_thread is not None:
+                hb_thread.join(timeout=1.0)
+            _abort_upstream()
+            if acquired:
+                srv.queue.release()
+
+    def _stream_chat_with_continuation(
+        self, resp, body, upstream_sid, t_up, est_tok,
+        guard_triggered, guard_saved, has_tools,
+        wfile_lock, last_write, cancel_ev, client_gone, abort_upstream,
+        cont_enabled=True, cont_max_rounds=2, max_tokens_cap=24576,
+        cont_caller=None,
+    ):
+        """OpenAI Chat Completions 流式尾部暂扣与空回复/截断自动补刀（含让路保序）。"""
+        srv = self.server
+        acquired = True
+        ttft_ms = None
+        chunk_id, chunk_model, chunk_created = "chatcmpl-gw", str(body.get("model") or ""), int(time.time())
+        usage = {}
+        out_text = []
+        seen_tc = bool(has_tools)
+        finish_reason = None
+        held_finish = None   # dict (JSON 对象)
+        held_usage = None    # dict (仅携带 usage 无 finish_reason 的独立块)
+        held_done = False
+        buf = b""
+
+        def _write_raw(raw_bytes):
+            if client_gone[0] or cancel_ev.is_set():
+                return False
+            with wfile_lock:
+                if client_gone[0] or cancel_ev.is_set():
+                    return False
+                try:
+                    self.wfile.write(raw_bytes)
+                    self.wfile.flush()
+                    last_write[0] = time.monotonic()
+                    return True
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    client_gone[0] = True
+                    cancel_ev.set()
+                    return False
+
+        def _handle_event(evt_bytes):
+            nonlocal ttft_ms, chunk_id, chunk_model, chunk_created, usage, seen_tc, finish_reason, held_finish, held_usage, held_done
+            lines = evt_bytes.decode("utf-8", errors="replace").splitlines()
+            for ln in lines:
+                s = ln.strip()
+                if not s:
+                    continue
+                if s.startswith(":"):
+                    if not _write_raw(s.encode("utf-8") + b"\n\n"):
+                        return
+                    continue
+                if not s.startswith("data:"):
+                    continue
+                payload_s = s[5:].strip()
+                if payload_s == "[DONE]":
+                    held_done = True
+                    continue
+                if not payload_s.startswith("{"):
+                    if not _write_raw(s.encode("utf-8") + b"\n\n"):
+                        return
+                    continue
+                try:
+                    j = json.loads(payload_s)
+                except Exception:
+                    if not _write_raw(s.encode("utf-8") + b"\n\n"):
+                        return
+                    continue
+                if not isinstance(j, dict):
+                    continue
+                if j.get("id"):
+                    chunk_id = j["id"]
+                if j.get("model"):
+                    chunk_model = j["model"]
+                if j.get("created"):
+                    chunk_created = j["created"]
+                if isinstance(j.get("usage"), dict):
+                    usage = {**usage, **j["usage"]}
+
+                choices = j.get("choices") or []
+                ch0 = choices[0] if choices and isinstance(choices[0], dict) else None
+                delta = ch0.get("delta") if (ch0 and isinstance(ch0.get("delta"), dict)) else None
+                fin = ch0.get("finish_reason") if ch0 else None
+
+                if delta:
+                    if delta.get("tool_calls"):
+                        seen_tc = True
+                    if isinstance(delta.get("content"), str) and "<tool_call" in delta["content"].lower() and not seen_tc:
+                        delta["content"], _ = strip_fake_tool_xml(delta["content"])
+                    has_vis = bool(delta.get("content") or delta.get("reasoning_content") or delta.get("reasoning"))
+                    if has_vis and ttft_ms is None:
+                        ttft_ms = int((time.time() - t_up) * 1000)
+                    if isinstance(delta.get("content"), str) and delta["content"]:
+                        out_text.append(delta["content"])
+
+                if fin is not None:
+                    finish_reason = fin
+                    # 若同一 chunk 同时带正文/思考与 finish_reason，先立即转发增量并清空暂扣块防重复
+                    if delta and (delta.get("content") or delta.get("reasoning_content") or delta.get("reasoning")):
+                        fwd = copy.deepcopy(j)
+                        fwd.pop("usage", None)
+                        fwd["choices"][0]["finish_reason"] = None
+                        if not _write_raw(b"data: " + json.dumps(fwd, ensure_ascii=False).encode("utf-8") + b"\n\n"):
+                            return
+                        j_held = copy.deepcopy(j)
+                        hd = j_held["choices"][0].get("delta")
+                        if isinstance(hd, dict):
+                            hd.pop("content", None)
+                            hd.pop("reasoning_content", None)
+                            hd.pop("reasoning", None)
+                        held_finish = j_held
+                    else:
+                        held_finish = j
+                    continue
+
+                if isinstance(j.get("usage"), dict) and not choices:
+                    held_usage = j
+                    continue
+                if isinstance(j.get("usage"), dict) and not (delta and (delta.get("content") or delta.get("reasoning_content") or delta.get("reasoning") or delta.get("tool_calls"))):
+                    held_usage = j
+                    continue
+
+                if not _write_raw(b"data: " + json.dumps(j, ensure_ascii=False).encode("utf-8") + b"\n\n"):
+                    return
+
+        while not cancel_ev.is_set() and not client_gone[0]:
+            chunk = resp.read(4096)
+            if not chunk:
+                break
+            buf += chunk.replace(b"\r\n", b"\n")
+            while b"\n\n" in buf:
+                evt, buf = buf.split(b"\n\n", 1)
+                _handle_event(evt)
+                if cancel_ev.is_set() or client_gone[0]:
+                    break
+        if buf.strip() and not cancel_ev.is_set() and not client_gone[0]:
+            _handle_event(buf)
+
+        # 在补刀开始前锁定纯净主流式结束时间与主生成 token 数
+        t_stream_end = time.time()
+        main_compl_t = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
+        if not main_compl_t and out_text:
+            main_compl_t = rough_estimate_tokens("".join(out_text))
+
+        cont_rounds = 0
+        cont_prompt = 0
+        caller = cont_caller or (lambda payload: self._call_backend_sync("/v1/chat/completions", payload, upstream_sid))
+        mt = int(body.get("max_tokens") or 0)
+        mode = _needs_cont(finish_reason, "".join(out_text), seen_tc, main_compl_t, mt, enabled=cont_enabled) if (not cancel_ev.is_set() and not client_gone[0]) else ""
+
+        while mode and cont_rounds < cont_max_rounds and not cancel_ev.is_set() and not client_gone[0]:
+            # 先显式关闭已读完的主上游连接释放单槽，再保留原 seq 与老化 bonus 让路重新排队
+            abort_upstream()
+            if not srv.queue.yield_slot(cancel_event=cancel_ev, client_sock=None):
+                acquired = False
+                break
+            if cancel_ev.is_set() or client_gone[0]:
+                break
+            cont_rounds += 1
+            with srv.runtime_lock:
+                srv.runtime_stats["cont_rounds"] += 1
+            cb = _build_cont_body(body, "".join(out_text), mode, max_tokens_cap=max_tokens_cap)
+
+            box, done_ev = {}, threading.Event()
+            def _run_cont():
+                try:
+                    box["data"] = caller(cb)
+                except Exception as exc:
+                    box["err"] = str(exc)
+                finally:
+                    done_ev.set()
+            threading.Thread(target=_run_cont, daemon=True).start()
+            while not done_ev.wait(0.2):
+                if cancel_ev.is_set() or client_gone[0]:
+                    break
+            if cancel_ev.is_set() or client_gone[0]:
+                break
+
+            c_data = box.get("data")
+            if not isinstance(c_data, dict):
+                LOG.write_line("gateway", f"[CONT] 流式第 {cont_rounds} 次补刀失败: {box.get('err', 'empty_response')}")
+                break
+            c_ch = (c_data.get("choices") or [{}])[0]
+            c_msg = c_ch.get("message") or {}
+            c_text = c_msg.get("content") or ""
+            c_tools = c_msg.get("tool_calls") or []
+            c_usage = c_data.get("usage") if isinstance(c_data.get("usage"), dict) else {}
+
+            prev_text = "".join(out_text)
+            delta_text = ""
+            if c_text:
+                stitched = _stitch(prev_text, c_text)
+                delta_text = stitched[len(prev_text):] if stitched.startswith(prev_text) else c_text
+                if delta_text:
+                    out_text.append(delta_text)
+                    for i in range(0, len(delta_text), 240):
+                        if not _write_raw(_sse_chunk(chunk_id, chunk_model, chunk_created, {"content": delta_text[i:i + 240]}, None)):
+                            break
+            if c_tools and not cancel_ev.is_set() and not client_gone[0]:
+                _write_raw(_sse_chunk(chunk_id, chunk_model, chunk_created, {"tool_calls": _tc_deltas(c_tools)}, None))
+                seen_tc = True
+                finish_reason = "tool_calls"
+
+            c_compl = int(c_usage.get("completion_tokens") or 0)
+            c_pr = int(c_usage.get("prompt_tokens") or 0)
+            cont_prompt += c_pr
+            usage["completion_tokens"] = int(usage.get("completion_tokens") or 0) + c_compl
+            base_pt = int(usage.get("prompt_tokens") or est_tok or 0)
+            usage["total_tokens"] = base_pt + int(usage["completion_tokens"])
+            LOG.write_line("gateway", f"[CONT] 流式 {mode} -> 第{cont_rounds}次: +{len(delta_text)}字/{len(c_tools)}工具")
+
+            if cancel_ev.is_set() or client_gone[0] or c_tools or not delta_text:
+                if not c_tools and delta_text:
+                    finish_reason = "stop"
+                break
+            finish_reason = "length" if (mt and c_compl >= mt - 2) else "stop"
+            if _looks_done("".join(out_text)) and not (mt and c_compl >= mt - 2):
+                break
+            mode = "cut"
+
+        p_tok = int(usage.get("prompt_tokens") or est_tok or 0)
+        c_tok = int(usage.get("completion_tokens") or 0)
+        if not c_tok and out_text:
+            c_tok = rough_estimate_tokens("".join(out_text))
+        cac_tok = int((usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
+
+        # 收尾补发：usage 块 -> 更新后的 finish_reason 块 -> 唯一一次 [DONE]
+        if not cancel_ev.is_set() and not client_gone[0]:
+            bill_p = p_tok + cont_prompt
+            bill_c = min(bill_p, cac_tok + cont_prompt)
+            pre_bill = srv.billing.calc_cost(bill_p, c_tok, cached_tok=bill_c)
+            if held_usage is not None or (usage and held_finish is not None and isinstance(held_finish.get("usage"), dict)):
+                out_u = dict(usage)
+                out_u["prompt_tokens"] = p_tok
+                out_u["completion_tokens"] = c_tok
+                out_u["total_tokens"] = p_tok + c_tok
+                _inject_usage_cost(out_u, pre_bill)
+                out_u = adjust_usage_for_client(out_u, guard_triggered, guard_saved)
+                if held_usage is not None:
+                    held_usage["usage"] = out_u
+                    _write_raw(b"data: " + json.dumps(held_usage, ensure_ascii=False).encode("utf-8") + b"\n\n")
+                if held_finish is not None and isinstance(held_finish.get("usage"), dict):
+                    held_finish["usage"] = out_u
+            if held_finish is not None:
+                if finish_reason and held_finish.get("choices"):
+                    held_finish["choices"][0]["finish_reason"] = finish_reason
+                _write_raw(b"data: " + json.dumps(held_finish, ensure_ascii=False).encode("utf-8") + b"\n\n")
+            else:
+                _write_raw(_sse_chunk(chunk_id, chunk_model, chunk_created, {}, finish_reason or "stop"))
+            _write_raw(b"data: [DONE]\n\n")
+
+        return {
+            "acquired": acquired,
+            "aborted": bool(cancel_ev.is_set() or client_gone[0]),
+            "p_tok": p_tok,
+            "c_tok": c_tok,
+            "cac_tok": cac_tok,
+            "cont_prompt": cont_prompt,
+            "cont_rounds": cont_rounds,
+            "ttft_ms": ttft_ms,
+            "main_compl_t": main_compl_t,
+            "t_stream_end": t_stream_end,
+            "out_text": "".join(out_text),
+            "finish_reason": finish_reason,
+        }
+
+    def _process_sse_event(self, evt_bytes, guard_triggered, guard_saved, has_tools, translated_from):
+        if not guard_triggered and has_tools:
+            return evt_bytes
+        lines = evt_bytes.decode("utf-8", errors="replace").splitlines()
+        out = []
+        for ln in lines:
+            if ln.startswith("data:") and ln[5:].strip().startswith("{"):
+                try:
+                    j = json.loads(ln[5:].strip())
+                    if guard_triggered and isinstance(j.get("usage"), dict):
+                        j["usage"] = adjust_usage_for_client(j["usage"], True, guard_saved)
+                    if not has_tools and isinstance(j.get("choices"), list):
+                        for ch in j["choices"]:
+                            delta = ch.get("delta") if isinstance(ch, dict) else None
+                            if isinstance(delta, dict) and isinstance(delta.get("content"), str) and "<tool_call" in delta["content"].lower():
+                                delta["content"], _ = strip_fake_tool_xml(delta["content"])
+                    ln = "data: " + json.dumps(j, ensure_ascii=False)
+                except Exception:
+                    pass
+            out.append(ln)
+        return "\n".join(out).encode("utf-8")
+
+    def _call_backend_sync(self, path, payload, session_id):
+        srv = self.server
+        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        hdrs = {"Content-Type": "application/json", "x-session-id": session_id}
+        if srv.backend_api_key:
+            hdrs["Authorization"] = f"Bearer {srv.backend_api_key}"
+        try:
+            req = urllib.request.Request(f"http://{srv.backend_host}:{srv.backend_port}{path}", data=raw, headers=hdrs, method="POST")
+            with _LOCAL_OPENER.open(req, timeout=300) as r:
+                return json.loads(r.read().decode("utf-8", errors="replace"))
+        except Exception:
+            return None
+
+    def _forward_raw_simple(self, path, raw_body):
+        srv = self.server
+        hdrs = {"Content-Type": "application/json"}
+        if srv.backend_api_key:
+            hdrs["Authorization"] = f"Bearer {srv.backend_api_key}"
+        try:
+            req = urllib.request.Request(f"http://{srv.backend_host}:{srv.backend_port}{path}", data=raw_body, headers=hdrs, method="POST")
+            with _LOCAL_OPENER.open(req, timeout=35) as r:
+                data = r.read()
+                self.send_response(r.status)
+                self._send_cors()
+                self.send_header("Content-Type", r.headers.get("Content-Type") or "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+        except Exception as e:
+            self._send_error_json(502, str(e))
+
+
+def main():
+    node_cfg, profile, profiles_doc = cm.load_node_config(BASE_DIR)
+    net = node_cfg.get("network") or {}
+    ap = argparse.ArgumentParser(description="Strata 统一核心网关")
+    ap.add_argument("--host", default=net.get("listen_host", "0.0.0.0"))
+    ap.add_argument("--listen", type=int, default=int(net.get("listen_port", 8081)))
+    ap.add_argument("--target", type=int, default=int(net.get("backend_port", 8083)))
+    ap.add_argument("--selftest", action="store_true", help="无后端启动自检后退出")
+    args = ap.parse_args()
+    node_cfg.setdefault("network", {})["listen_host"] = args.host
+    node_cfg["network"]["listen_port"] = args.listen
+    node_cfg["network"]["backend_port"] = args.target
+
+    srv = StrataGatewayServer((args.host, 0 if args.selftest else args.listen), GatewayHandler, node_cfg, profile, profiles_doc, base_dir=BASE_DIR)
+    if args.selftest:
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with _LOCAL_OPENER.open(f"http://127.0.0.1:{port}/health", timeout=2.0) as r:
+                print(r.read().decode("utf-8"))
+            return
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    srv.gpu.start()
+    srv.mesh.start()
+    LOG.write_line(
+        "gateway",
+        f"[START] node={node_cfg.get('node_id')} role={node_cfg.get('node_role')} "
+        f"listen={args.host}:{args.listen} backend={srv.backend_host}:{srv.backend_port} "
+        f"family={node_cfg['_meta']['model_family']} sha={srv.mesh.core_sha256} "
+        f"translate={srv.proto_translate}",
+    )
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.mesh.stop()
+        srv.gpu.stop()
+        srv.billing.flush(force=True)
+        srv.speed.flush(force=True)
+        srv.server_close()
+
+
+if __name__ == "__main__":
+    main()

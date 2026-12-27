@@ -1,0 +1,109 @@
+{
+  "_comment": "复制为 config/node.local.json 后按单机实际硬件与模型路径填写；该文件不进 Git",
+  "node_id": "node-primary",
+  "display_name": "Primary Node",
+  "node_role": "follower",
+  "network": {
+    "listen_host": "0.0.0.0",
+    "listen_port": 8081,
+    "backend_host": "127.0.0.1",
+    "backend_port": 8083,
+    "backend_api_key": "",
+    "queue_timeout_s": 300,
+    "sse_heartbeat_s": 5.0
+  },
+  "model": {
+    "id": "example-model",
+    "name": "Example-Model-Name",
+    "local_model_id": "node-primary-model",
+    "arch": "auto",
+    "backend": "cuda",
+    "max_context": 131072,
+    "aliases": ["default", "auto", "local"]
+  },
+  "engine": {
+    "exe": "./engine/strata",
+    "cwd": "./engine",
+    "lib_dirs": [],
+    "control_dir": "./control",
+    "tokenizer": "",
+    "log": "./logs/8083_engine.log",
+    "args": ["--max-context", "131072"],
+    "vision": {
+      "enabled": false,
+      "exe": "",
+      "mmproj": "",
+      "model": "",
+      "gpu": true,
+      "elastic_idle_s": 45,
+      "max_tokens": 1024,
+      "threads": 4
+    },
+    "mtp": {
+      "path": "",
+      "mode": "auto",
+      "spec": 3
+    },
+    "open_browser": false
+  },
+  "gateway": {
+    "protocol_translate": {
+      "anthropic": false,
+      "responses": false
+    },
+    "continuation": {
+      "enabled": true,
+      "max_rounds": 2
+    },
+    "pruning": {
+      "redline_ratio": 0.85,
+      "target_ratio": 0.72,
+      "responses_redline_ratio": 0.95,
+      "reserve_output_tokens": 32768,
+      "max_output_cap": 65536,
+      "max_total_cap": 114688
+    },
+    "billing": {
+      "standard": "DeepSeek-V4.1-Flash",
+      "tier_mode": "auto",
+      "quota_cny": 1000.0,
+      "quota_usd": 150.0
+    },
+    "zh_anchor": {
+      "enabled": false
+    }
+  },
+  "cluster": {
+    "enabled": true,
+    "cluster_id": "CHANGE_ME_CLUSTER_ID",
+    "cluster_secret": "CHANGE_ME_CLUSTER_SECRET",
+    "poll_interval_s": 2.5,
+    "poll_timeout_s": 0.8,
+    "breaker_fail_threshold": 3,
+    "breaker_cooldown_s": 15.0,
+    "dispatch_cooldown_s": 3.0,
+    "affinity_hot_tokens": 49152,
+    "family_policy": "same_family_only",
+    "overflow_rescue": true,
+    "peers": [],
+    "_peers_example": [
+      {
+        "node_id": "node-worker",
+        "display_name": "Worker Node",
+        "url": "http://192.168.1.11:8081",
+        "api_key": "CHANGE_ME_API_KEY",
+        "models": ["node-worker-model"],
+        "aliases": [],
+        "fallback_context": 131072,
+        "fallback_family": "generic_chat",
+        "fallback_vision": false
+      }
+    ]
+  },
+  "plugins": {
+    "zcode_zh_map": false,
+    "hermes_sys_zh_map": false,
+    "hermes_tools_zh": false,
+    "personal_memory": false
+  }
+}

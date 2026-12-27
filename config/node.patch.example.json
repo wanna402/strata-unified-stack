@@ -1,0 +1,12 @@
+{
+  "_comment": "复制为 config/node.patch.json 编写单机差异化覆写（启动时与 model_profiles.json -> node.local.json 执行 JSON Deep Merge）；该文件不进 Git",
+  "plugins": {
+    "zcode_zh_map": false,
+    "hermes_sys_zh_map": false,
+    "hermes_tools_zh": false,
+    "personal_memory": false
+  },
+  "gateway": {},
+  "engine": {},
+  "cluster": {}
+}

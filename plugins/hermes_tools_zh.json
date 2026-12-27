@@ -1,0 +1,168 @@
+{
+  "execute_code": {
+    "description": "运行可编程调用 Hermes 工具的 Python 代码。适用于需要 3 次及以上工具调用且含中间逻辑的场景：过滤/汇总大输出、条件分支或循环处理（N 个页面/文件、失败重试）。单次调用、需完整审阅结果或需用户交互的操作请直接调用常规工具。\n\n代码在持久化会话内核中执行：变量、导入和已加载数据跨 execute_code 调用保留，可基于前序工作继续，超时或中断会丢失该状态。\n\n可通过 `from hermes_tools import ...` 导入（均返回 dict）：\n  web_search(query: str, limit: int = 5) -> {\"data\": {\"web\": [{\"url\", \"title\", \"description\"}, ...]}}\n  web_extract(urls: list[str], char_limit: int = None) -> {\"results\": [{\"url\", \"title\", \"content\", \"error\"}, ...]}（markdown 正文，无 LLM 摘要；超出 char_limit 默认 15000 字时首尾截断并落盘）\n  read_file(path: str, offset: int = 1, limit: int = 2000) -> {\"content\", \"text\", \"total_lines\"}（行号从 1 开始）\n  write_file(path: str, content: str)（全量覆写；已存在文件须先 read_file 否则拒写）\n  search_files(pattern: str, target=\"content\", path=\".\", file_glob=None, limit=50, order=\"discovery\")\n  patch(path: str, old_string: str, new_string: str, replace_all: bool = False)\n  terminal(command: str, timeout=None, workdir=None) -> {\"output\": \"...\", \"exit_code\": N}（仅前台执行，不支持后台/pty）\n\n限制：单次超时 5 分钟，最多 50 次工具调用；stdout 超过 50KB 仅内联展示首尾，完整内容自动保存至文件并在结果中返回路径。\n\n在当前工作目录执行；若激活了 venv/conda 则使用该环境 Python，否则使用 Hermes 自带 Python。辅助函数需显式导入：`from hermes_tools import json_parse, shell_quote, retry`。",
+    "params": {
+      "properties.code": "要执行的 Python 代码；请将最终结果打印到 stdout。",
+      "properties.reset": "运行前清空内核持久化状态并重新开始。"
+    }
+  },
+  "memory": {
+    "description": "将跨会话持久化的重要事实保存到长期记忆。记忆会注入后续每轮上下文，务必保持精简高信噪比。\n\n用法：通过 operations 数组在一次调用内完成对同一目标的所有增删改（每项为 {action, content?, old_text?}）。批量变更原子执行，仅对最终结果校验字符上限，因此可在同一批内先删除/精简旧条目再新增。\n\n适用范围：仅记录跨所有任务都适用的事实（用户身份、稳定环境信息、全局通用约定）。具体任务中学到的流程、踩坑或偏好请用 skill_manage 写入对应技能（按需加载）；切勿将临时进度、日志、易复查事实或大段数据塞入记忆。\n\n目标说明：'user' = 用户画像（姓名、角色、偏好、风格）；'memory' = 个人笔记（环境、约定、工具特性、经验教训）。若容量已满被拒绝，请合并删除/缩短旧条目与新增操作后单批重发。",
+    "params": {
+      "properties.target": "记忆存储目标：'memory' 表示个人笔记，'user' 表示用户画像。",
+      "properties.operations": "单次调用内原子执行的变更列表（单次变更传单元素列表），整体受最终字符预算约束。",
+      "properties.operations.items.properties.content": "'add' 和 'patch' 必填。'add' 为新条目文本；'patch' 为替换 old_text 的新文本（条目其余部分保留）。",
+      "properties.operations.items.properties.old_text": "'patch' 和 'remove' 必填：匹配某条记忆中的文本。'patch' 精确替换该片段（须在条目中唯一出现）；'remove' 删除整条。'add' 时省略。"
+    }
+  },
+  "patch": {
+    "description": "对文件进行精确查找替换编辑。请用本工具代替终端里的 sed/awk。内置模糊匹配（9 种策略），不会因轻微空白/缩进差异失败。返回统一 diff 并在编辑后自动做语法检查。查找唯一字符串并替换。",
+    "params": {
+      "properties.path": "要编辑的文件路径。",
+      "properties.old_string": "要查找并替换的原文本。除非 replace_all=true，否则必须在文件中唯一；可多带几行上下文确保唯一性。",
+      "properties.new_string": "替换后的新文本，须与 old_string 不同。传空字符串 '' 表示删除匹配内容。",
+      "properties.replace_all": "是否替换全部匹配项，而非要求唯一匹配（默认 false）。"
+    }
+  },
+  "read_file": {
+    "description": "读取文本文件（带行号和分页）或列出目录内容。请用本工具代替终端里的 cat/head/tail/ls。输出格式为 'LINE_NUM|CONTENT'。超过约 100K 字符会按行边界截断并返回 next_offset，可用 offset 续读。支持自动提取可读文本：.ipynb、Office（.docx/.xlsx/.pptx 及旧版 .doc/.ppt/.xls）、PDF（文本层）、OpenDocument、RTF、EPUB、SQLite（.db/.sqlite：表结构、行数、前几行）。不能读取图片/二进制文件，图片请改用 vision_analyze。",
+    "params": {
+      "properties.path": "要读取的文件路径，或要列出条目类型与大小的目录路径（支持绝对路径、相对路径或 ~/path）。",
+      "properties.offset": "起始读取行号（从 1 开始，默认 1）；负数表示读取最后 N 行。",
+      "properties.limit": "最多读取行数（默认 2000，上限 2000），同时受约 100K 字符上限限制（超限返回 next_offset）。"
+    }
+  },
+  "search_files": {
+    "description": "按内容或文件名搜索文件。请用本工具代替终端里的 grep/rg/find/ls。基于 ripgrep，比 shell 命令更快。",
+    "params": {
+      "properties.pattern": "内容搜索传正则表达式；文件名搜索传通配符（如 '*.py'、'*config*'）。",
+      "properties.target": "'content' 搜索文件内容，'files' 按文件名查找文件。",
+      "properties.path": "要搜索的目录或文件路径。",
+      "properties.file_glob": "仅内容搜索有效：按文件名模式过滤（如 '*.py'）。",
+      "properties.limit": "最多返回结果数。",
+      "properties.offset": "跳过前 N 条结果用于分页。",
+      "properties.order": "仅文件搜索有效：'discovery' 为快速有界遍历顺序；'modified' 为全局最新修改优先（可能扫描整棵目录树）。",
+      "properties.output_mode": "仅内容搜索有效：'content' 显示带行号的匹配行，'files_only' 仅列文件路径，'count' 显示各文件匹配数。",
+      "properties.context": "仅内容搜索有效：每条匹配前后附带的上下文行数。"
+    }
+  },
+  "skill_manage": {
+    "description": "创建、更新或删除技能（面向重复任务的流程化记忆）。所有操作原子生效，任一失败即整批回滚。操作类型：create（落盘到当前 profile 的 skills 目录或配置的 skills.create_dir；须位于同一技能其他操作之前）、patch（优先用 old_string/new_string 局部修改）、write_file/remove_file（辅助文件）、delete（仅可单独执行）。已有技能在原位置修改。description 不超过 60 字符，格式为 'Use when <trigger>. <behavior>.'，勿写分类名。记录祈使句规则与原因，不写日志/PR号/日期；skill_view() 可查看格式规范。",
+    "params": {
+      "properties.operations": "按顺序执行的操作列表（单次编辑传单元素列表）；每项须指定目标技能名（小写字母、连字符或下划线，最长 64 字符）。每种 action 有独立字段结构。",
+      "properties.operations.items.anyOf.0.properties.content": "完整 SKILL.md 文本（含 YAML frontmatter 与 markdown 正文）。",
+      "properties.operations.items.anyOf.0.properties.category": "可选分类子目录（如 'devops'）。",
+      "properties.operations.items.anyOf.1.properties.old_string": "要查找的原文本（匹配语义同 patch 工具）。",
+      "properties.operations.items.anyOf.1.properties.new_string": "替换文本；空字符串表示删除匹配内容。",
+      "properties.operations.items.anyOf.1.properties.replace_all": "是否替换全部匹配项（默认 false）。",
+      "properties.operations.items.anyOf.1.properties.file_path": "可选辅助文件路径（同 write_file 格式）；默认为 SKILL.md。",
+      "properties.operations.items.anyOf.2.properties.content": "整份重写 SKILL.md（替换全文件，最后手段，请先通过 skill_view() 读取）。",
+      "properties.operations.items.anyOf.3.properties.file_path": "相对于技能自身目录的路径，如 'references/api.md'（勿带前导斜杠、勿用绝对路径；首段须为 references/、templates/、scripts/ 或 assets/）。",
+      "properties.operations.items.anyOf.3.properties.file_content": "辅助文件的完整文本内容。",
+      "properties.operations.items.anyOf.4.properties.file_path": "要删除的辅助文件路径（同 write_file 格式）。",
+      "properties.operations.items.anyOf.5.properties.absorbed_into": "仅用于整理合并：吸收本技能的总括技能名（须已存在）。"
+    }
+  },
+  "skill_view": {
+    "description": "加载指定技能的 SKILL.md，或读取其关联的 references/templates/scripts 文件。首次调用返回 SKILL.md 及 linked_files 字典；传入 file_path 可再读取其中具体文件。",
+    "params": {
+      "properties.name": "技能名称（可用 skills_list 查看可用技能）。插件提供的技能请使用 'plugin:skill' 格式。",
+      "properties.file_path": "可选：技能目录内关联文件的路径（如 'references/api.md'、'templates/config.yaml'、'scripts/validate.py'）。省略则返回主 SKILL.md。"
+    }
+  },
+  "skills_list": {
+    "description": "列出可用技能（名称 + 简介）。需要完整内容请调用 skill_view(name)。",
+    "params": {
+      "properties.category": "可选分类过滤条件，用于缩小结果范围。"
+    }
+  },
+  "terminal": {
+    "description": "在当前环境段落指定的系统/Shell/后端中执行命令行。cwd 与环境变量在多次调用间保持（激活虚拟环境或 export 一次即可）。过长输出会截断并把全文存盘；勿仅为了缩短输出而管道接 head/tail。\n\n默认前台执行并等待完成；固定等待请在前台 sleep，勿开后台轮询。后台服务请单独做健康检查，任务管理用 process_manage。cd 后以返回的 \"cwd\" 为准。勿用终端读、搜或改写文本文件（如 cat/head/tail/sed/grep/find/echo >/heredoc），请改用 read_file、search_files、patch 与 write_file；多文件操作可并发调用或在 execute_code 中循环。",
+    "params": {
+      "properties.background": "仅用于返回后仍需继续运行的命令；将返回一个 session_id。",
+      "properties.timeout": "最大等待秒数（默认 180，前台上限 600）。提前结束会立即返回，建议设宽裕些；超过 600 秒将自动转为带 notify_on_complete=true 的后台受控任务（勿重复执行）。",
+      "properties.workdir": "仅本次命令生效的绝对工作目录。",
+      "properties.pty": "配合 background=true：为交互式 CLI（REPL、编码代理）分配伪终端，用 process_manage write/submit 驱动。仅支持本地后端。",
+      "properties.notify": "配合 background=true。true：进程退出时通知一次（适用于构建、测试、部署等会结束的任务）；['pattern', ...]：匹配到某行时触发一次就绪通知（适用于常驻进程）；服务/守护进程可省略。",
+      "properties.heartbeat": "配合 background=true：每 N 秒（最少 60）通知一次新输出，无新输出则跳过；仅用于需中途响应的有界任务，勿用于常驻服务。会隐含 notify=true；0 表示关闭。",
+      "properties.persist_on_release": "配合 background=true：在会话结束、/new、压缩等清理后继续存活（宿主机退出除外）。仅用于用户明确要求跨会话保留的任务。"
+    }
+  },
+  "vision_analyze": {
+    "description": "将图片加载进对话以便查看。每当用户提及或提供图片时调用它，然后根据看到的画面作答。",
+    "params": {
+      "properties.image_url": "要加载的图片 URL（http/https）、本地文件路径或 data: URL。",
+      "properties.question": "针对该图片的问题或分析要求。",
+      "properties.region": "可选 [x1, y1, x2, y2] 裁剪框（原图像素坐标），在任何降采样前裁剪以保留全分辨率。可先看全图，再传 region 放大查看小字或细节。"
+    }
+  },
+  "web_extract": {
+    "description": "抓取网页 URL 正文，返回干净的 markdown/文本（无 LLM 摘要，速度快）。也支持 PDF 链接（如 arXiv 论文、文档）。默认 15000 字符预算内完整返回；超长页面返回首尾窗口并在页脚给出完整落盘路径，可用 read_file 分页读取中间内容。行内图片显示为 [IMAGE: alt]，真实图片链接保留。若遇失败、超时或需要 JS/登录/点击，请改用浏览器工具。",
+    "params": {
+      "properties.urls": "要提取正文的 URL 列表（单次最多 5 个 URL）。",
+      "properties.char_limit": "可选每页返回字符预算（默认 15000）。超长页面仅返回首尾并把全文存盘；需要更多正文内联时可调大此值。"
+    }
+  },
+  "web_search": {
+    "description": "搜索网页：返回标题、URL 与摘要（默认 5 条）。如需阅读网页正文请配合 web_extract。查询串直接透传给配置的搜索后端，支持后端支持的运算符（如 site:domain、filetype:pdf、intitle:word、-term 及 \"exact phrase\"）。",
+    "params": {
+      "properties.query": "要检索的网页查询关键词；可使用 site:example.com、filetype:pdf、intitle:word、-term 或 \"exact phrase\" 等运算符。",
+      "properties.limit": "最多返回结果数，默认 5。"
+    }
+  },
+  "write_file": {
+    "description": "将内容写入文件并完全覆盖原内容。请用本工具代替终端里的 echo/cat heredoc。自动创建父目录。会覆盖整个文件；局部修改请用 'patch'。写入已存在文件前须先调用 read_file，否则拒写（文件不变）；遇拒写时先 read_file 合并再重试。写入后自动对 .py/.json/.yaml/.toml 等做语法检查（仅报告本次新增错误）。结果中 verified:true 表示已校验落盘哈希，无需再重读确认。",
+    "params": {
+      "properties.path": "要写入的文件路径（不存在则创建，已存在则覆盖）。",
+      "properties.content": "要写入文件的完整文本内容。"
+    }
+  },
+  "tool_search": {
+    "description_variants": {
+      "Search 3 additional tools that are loaded on demand. Send one keyword query per capability you need; returns matching tool names and descriptions. Then `tool_describe` loads schemas and `tool_call` invokes. Tools already in your tool list need no search.\n\nEvery tool listed below exists: never call it unavailable, and go straight to `tool_describe` when you see the exact name.\n\nDeferred tool catalog (call schemas via `tool_describe`, invoke via `tool_call`):\n- session_search: Search or read past Hermes conversations (FTS5), or scroll inside one.\n- process_manage: Poll, wait on, send input to, or kill terminal(background=true) processes.\n- todo_list: Track a task list for multi-step work (3+ steps).": "按需检索 3 个延迟加载的扩展工具。按所需能力发送关键词查询，返回匹配工具名与说明；随后用 `tool_describe` 加载参数 Schema，用 `tool_call` 调用。已在工具列表中的工具无需检索。\n\n以下列出的工具均真实存在：绝不要声称不可用，见到精确名称即可直接调用 `tool_describe`。\n\n延迟工具目录（先 `tool_describe` 再 `tool_call`）：\n- session_search：检索或读取过往 Hermes 会话（FTS5），或在会话内翻页。\n- process_manage：轮询、等待、向后台进程输入或终止 terminal(background=true) 进程。\n- todo_list：跟踪多步骤任务（3 步及以上）的任务清单。",
+      "Search 8 additional tools that are loaded on demand. Send one keyword query per capability you need; returns matching tool names and descriptions. Then `tool_describe` loads schemas and `tool_call` invokes. Tools already in your tool list need no search. Searches also cover the user's connected app accounts, whose tools are hosted and so never listed here (results named `connectors__<app>__<tool>`); `manage_connections` checks or connects an account and installs MCP servers.\n\nEvery tool listed below exists: never call it unavailable, and go straight to `tool_describe` when you see the exact name.\n\nDeferred tool catalog (call schemas via `tool_describe`, invoke via `tool_call`):\n- browser_vault: Fill saved logins, 2FA codes, cards and addresses on the CURRENT browser page.\n- computer_use: Drive the desktop via cua-driver: screenshots, mouse, keyboard, scroll, drag.\n- manage_connections: Connect the user's app accounts and install MCP servers.\n- cronjob_manage: Schedule recurring or one-off agent tasks (cron jobs): create, list, edit, run.\n- session_search: Search or read past Hermes conversations (FTS5), or scroll inside one.\n- process_manage: Poll, wait on, send input to, or kill terminal(background=true) processes.\n- todo_list: Track a task list for multi-step work (3+ steps).\n- text_to_speech: Convert text to speech audio.": "按需检索 8 个延迟加载的扩展工具（含已连接的第三方应用托管工具 `connectors__<app>__<tool>`）。按所需能力发送关键词查询，返回匹配工具名与说明；随后用 `tool_describe` 加载 Schema，用 `tool_call` 调用。已在工具列表中的工具无需检索。\n\n以下列出的工具均真实存在：绝不要声称不可用，见到精确名称即可直接调用 `tool_describe`。\n\n延迟工具目录（先 `tool_describe` 再 `tool_call`）：\n- browser_vault：在当前浏览器页面填充已保存的登录凭据、2FA 验证码、银行卡与地址。\n- computer_use：通过 cua-driver 操控桌面（截图、鼠标、键盘、滚动、拖拽）。\n- manage_connections：连接用户应用账号并安装 MCP 服务。\n- cronjob_manage：创建、列出、编辑或运行定时/一次性代理任务。\n- session_search：检索或读取过往 Hermes 会话（FTS5），或在会话内翻页。\n- process_manage：轮询、等待、向后台进程输入或终止 terminal(background=true) 进程。\n- todo_list：跟踪多步骤任务（3 步及以上）的任务清单。\n- text_to_speech：将文本转换为语音音频。"
+    },
+    "params": {
+      "properties.queries": "每项能力对应一条查询：服务 + 动作 + 对象关键词（如 ['gmail send email', 'github create issue']），勿写问句；所有词须匹配工具文本，并行检索。",
+      "properties.limit": "每条查询最多返回匹配数（默认 5）。"
+    }
+  },
+  "tool_describe": {
+    "description": "加载 `tool_search` 返回工具的完整 JSON Schema。若未知延迟工具参数则须在 `tool_call` 前调用，请将所需工具名合并在一次调用中批量获取。",
+    "params": {
+      "properties.names": "精确工具名列表（由 tool_search 返回）；传入单个字符串也视作单工具查询。"
+    }
+  },
+  "tool_call": {
+    "description": "调用延迟加载的工具：`calls` 为 `{name, arguments}` 对象数组，每项对应一次调用（可并发批量调用，结果按序返回）。参数须符合 `tool_describe` 返回的 Schema，审批与钩子规则照常生效。",
+    "params": {
+      "properties.calls": "一次或多次独立的延迟工具调用列表。",
+      "properties.calls.items.properties.name": "要调用的精确工具名称。",
+      "properties.calls.items.properties.arguments": "符合该工具 Schema 的参数对象。"
+    }
+  },
+  "clarify": {
+    "description": "当需要用户做出决策或反馈时，向用户提出一个或多个问题。将所有问题放入 `questions`（1-5 项）——单问题传单元素数组，彼此独立的多个问题合并在一次调用中。每题支持：单选（最多 4 个选项，推荐项放首位并由界面自动附加 Other 自由输入行）、多选（multi_select=true）或开放问答（省略 choices）。选项只能放在 `choices` 中，切勿写入题干文本。返回按题序排列的 `{responses: [...], outcome}`（status 为 answered/skipped/unanswered，outcome 为 submitted/cancelled/timed_out/undelivered）。低风险细节尽量自行决定；高危命令确认由 terminal 处理，勿用此工具。",
+    "params": {
+      "properties.questions": "问题列表。每项含：问题文本（不含选项）、可选 choices 选项列表（推荐项放第一；省略则为开放问答）、可选 multi_select。回答按题序返回并回显题干。"
+    }
+  },
+  "browser_exec": {
+    "description": "驱动真实浏览器处理 JS 页面、登录、表单与点击（Browser Use CLI）。`code` 为完整 Python（可用标准库），需返回的数据请 print(...)。`code` 首行用不超过 60 字符的简明注释描述当前步骤（用作界面步骤标签）。\n\n状态说明：浏览器会话与工作区跨调用持久化，但 Python 变量不保留（每次新解释器）。工作区目录为 $BH_AGENT_WORKSPACE（结果中亦含 workspace），agent_helpers.py 中函数自动导入。多条目采集请分批追加写入工作区 JSON/CSV 并用 Python 汇总校验数量。\n\n常用预导入函数：new_tab(url)、goto_url(url)、wait_for_load()、page_info()、js(expr)（函数体须包成 `js('(() => {...})()')`）、fill_input(selector, text)、click_at_xy(x, y)、capture_screenshot()（截图不自动附入结果，查看需传给 vision_analyze）、cdp('Domain.method', **kwargs)、ensure_real_tab()。遇到登录/结账/2FA 表单时通过 tool_call 调用 browser_vault，严禁直接输入或猜密码/卡号/CVC/验证码。",
+    "params": {
+      "properties.code": "使用预导入浏览器辅助函数的 Python 代码。",
+      "properties.session": "具名隔离浏览器会话（拥有独立守护进程与浏览器，并发任务互不串标签页）。同一系列调用请复用同一名称；省略则使用共享默认会话。",
+      "properties.timeout_s": "等待代码执行完成的最大秒数（上限 1800）。"
+    }
+  },
+  "delegate_task": {
+    "description": "派生隔离的子代理。每个子代理拥有独立对话、终端会话与工具集，仅将最终摘要返回给你。并发子代理会同步等待并一并返回结果。\n\n适用场景：重推理子任务、会撑爆当前上下文的工作，或彼此独立的并行工作流。\n勿用于：无推理的机械多步操作（改用 execute_code）、单次工具调用、需向用户提问的任务、或需跨越当前会话持久化的任务（改用 cronjob 或 terminal(background=True, notify=True, persist_on_release=True)）。\n\n规则：子代理对当前对话一无所知，务必通过 'context' 传入全部背景与输出语言/风格要求（如要求用简体中文）；子代理摘要只是自述，涉及外部副作用（上传/远程写入/发布）须由父代理亲自核验真实句柄后再汇报；子代理不可关闭追踪任务，也不可调用 delegate_task、memory 或 cronjob_manage。",
+    "params": {
+      "properties.tasks": "每个子代理对应一条任务项；多项将并发执行（单用户上限 10，通过 delegation.max_concurrent_children 配置）。派生时必填。",
+      "properties.tasks.items.properties.goal": "该子代理需完成的目标，须具体且自洽。",
+      "properties.tasks.items.properties.context": "该子代理所需的背景信息：文件路径、报错信息、约束条件。每个子代理仅可见自己的 context，共享背景请在每个需要的任务中重复提供。",
+      "properties.tasks.items.properties.output_schema": "子代理最终回答须校验通过的 JSON Schema（将提前告知子代理；父代理校验并在失败时做一次有界修正重试，结果附带 schema_valid 与 schema_errors，原始文本仍会保留为摘要）。请保持宽松，仅将必读字段设为 required。",
+      "properties.tasks.items.properties.images": "该子代理必须直接查看的图片（最多 8 张）：本地路径或 http(s) URL。支持视觉的子代理会在首轮收到像素，纯文本子代理会收到路径提示供 vision_analyze 使用。文本文件路径请勿放此处，应写入 'context'。"
+    }
+  }
+}

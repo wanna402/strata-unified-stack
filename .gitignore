@@ -1,0 +1,58 @@
+# 模型权重、引擎与控制端（严禁入库）
+/models/
+/q4-lite/
+/control/
+/engine/
+/downloads/
+/tokenizers/
+
+# 备份、暂存、参考源与工具缓存
+/backups/
+/_staging_*/
+/_merge_ref/
+/.screenshots/
+/.workbuddy/
+__pycache__/
+*.pyc
+*.pyo
+
+# 单机专属配置与密钥（绝不入库防覆盖与泄露）
+/config/*.local.json
+/config/node.patch.json
+/configs/
+
+# 运行态账本与日志
+/runtime/
+/logs/
+*.log
+
+# 旧版脚本（待切换新启动器后清理，当前暂留磁盘防影响在线旧托盘）
+/strata_gateway.py
+/strata_launcher.py
+/gateway_dashboard.py
+/stop_strata_services.py
+
+# 旧测试、旧基准工具与根目录历史文档/散落文件
+/tests/
+/tools/*
+!/tools/check_config.py
+!/tools/sync_node.py
+/AB_*.md
+/MERGE_*.md
+/STRATA_*.md
+/_parse_strata_*.py
+/_strata_data.json
+/*.png
+/*.miora
+/*.html
+
+# 历史快照与大体积二进制/数据库
+*.bak_*
+bak-*
+*.gguf
+*.strata
+*.bin
+*.db
+*.sqlite
+*.sqlite3
+*.tmp

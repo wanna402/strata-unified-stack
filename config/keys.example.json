@@ -1,0 +1,16 @@
+{
+  "_comment": "复制为 config/keys.local.json 并按实际客户端配置 API Key 与额度；该文件不进 Git",
+  "admin": {
+    "name": "Admin 主控",
+    "enabled": true,
+    "priority": 0,
+    "quota_cny": 1000.0,
+    "quota_usd": 150.0
+  },
+  "sk-local-demo": {
+    "name": "示例客户端",
+    "enabled": true,
+    "priority": 1,
+    "detect_ua": true
+  }
+}
