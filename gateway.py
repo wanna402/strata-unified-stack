@@ -21,11 +21,14 @@ import http.client
 import ipaddress
 import json
 import os
+import py_compile
 import re
+import secrets
 import select
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -129,6 +132,54 @@ def _client_sock_eof(sock):
 def _is_local_ip(ip):
     s = str(ip or "").strip().lower()
     return s in LOCAL_HOSTS or s.startswith("127.")
+
+
+def _is_private_or_local_ip(ip):
+    if _is_local_ip(ip):
+        return True
+    addr = _parse_valid_lan_ipv4(ip)
+    return addr is not None and any(addr in net for net in _PRIV_IPV4_NETS)
+
+
+def _split_host_port(host_hdr, default_port=80):
+    s = str(host_hdr or "").strip()
+    if not s:
+        return "", default_port
+    if s.startswith("["):
+        end = s.find("]")
+        if end < 0:
+            return "", default_port
+        host = s[1:end].lower()
+        rest = s[end + 1:]
+        if rest.startswith(":") and rest[1:].isdigit():
+            return host, int(rest[1:])
+        return host, default_port
+    if s.count(":") == 1:
+        h, p = s.split(":", 1)
+        if p.isdigit():
+            return h.lower(), int(p)
+    return s.lower(), default_port
+
+
+def _is_same_origin_url(url_str, host_hdr):
+    raw = str(url_str or "").strip()
+    if not raw or raw.lower() == "null":
+        return False
+    try:
+        parsed = urlparse(raw)
+    except Exception:
+        return False
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    def_port = 443 if parsed.scheme == "https" else 80
+    req_host, req_port = _split_host_port(host_hdr, default_port=def_port)
+    if not req_host:
+        return False
+    try:
+        src_port = parsed.port if parsed.port is not None else def_port
+    except ValueError:
+        return False
+    return parsed.hostname.lower() == req_host and src_port == req_port
 
 
 _TUN_IPV4_NET = ipaddress.ip_network("198.18.0.0/15")
@@ -2806,8 +2857,427 @@ def _inject_usage_cost(usage_obj, bill_info):
 
 
 # ============================================================
-#  12. HTTP 服务器与处理器
+#  12. 安全快进自更新与 HTTP 服务器 / 处理器
 # ============================================================
+_RESTART_HELPER_CODE = r"""
+import json, os, socket, subprocess, sys, time
+
+cfg = json.loads(sys.argv[1])
+base_dir = cfg["base_dir"]
+port = int(cfg["port"])
+old_pid = int(cfg["old_pid"])
+delay_s = float(cfg["delay_s"])
+cmd = list(cfg["cmd"])
+log_path = cfg["log_path"]
+my_pid = os.getpid()
+
+def log(msg):
+    try:
+        os.makedirs(os.path.dirname(log_path), exist_ok=True)
+        with open(log_path, "a", encoding="utf-8", errors="replace") as f:
+            f.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}\n")
+    except Exception:
+        pass
+
+def port_open(p):
+    try:
+        with socket.create_connection(("127.0.0.1", p), timeout=0.3):
+            return True
+    except OSError:
+        return False
+
+def kill_pid_only(pid):
+    if pid <= 0 or pid == my_pid:
+        return
+    if os.name == "nt":
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        # 严禁加 /T，避免作为旧网关子进程的重启助手连带终止自己
+        subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True, timeout=10, creationflags=flags)
+    else:
+        import signal
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+
+def find_listening_pids(p):
+    pids = set()
+    if os.name == "nt":
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            out = subprocess.run(["netstat", "-ano"], capture_output=True, text=True, timeout=10, creationflags=flags).stdout
+            for line in out.splitlines():
+                parts = line.split()
+                if len(parts) >= 5 and parts[3] == "LISTENING" and parts[1].rsplit(":", 1)[-1] == str(p):
+                    if parts[4].isdigit():
+                        pids.add(int(parts[4]))
+        except Exception as e:
+            log(f"netstat error: {e}")
+    return pids
+
+log(f"restart scheduled port={port} old_pid={old_pid} delay={delay_s}s")
+time.sleep(max(0.1, delay_s))
+
+targets = set(find_listening_pids(port))
+if old_pid > 0:
+    targets.add(old_pid)
+targets.discard(my_pid)
+for pid in sorted(targets):
+    log(f"stopping pid={pid} (no /T)")
+    kill_pid_only(pid)
+
+deadline = time.monotonic() + 6.0
+while port_open(port) and time.monotonic() < deadline:
+    time.sleep(0.1)
+if port_open(port):
+    for pid in sorted(find_listening_pids(port) - {my_pid}):
+        kill_pid_only(pid)
+    time.sleep(0.5)
+
+if port_open(port):
+    log(f"ERROR port {port} still occupied; abort spawn")
+    sys.exit(2)
+
+kw = {
+    "cwd": base_dir,
+    "stdin": subprocess.DEVNULL,
+    "stdout": subprocess.DEVNULL,
+    "stderr": subprocess.DEVNULL,
+    "close_fds": True,
+    "env": os.environ.copy(),
+}
+if os.name == "nt":
+    # 不混用 DETACHED_PROCESS 与 CREATE_NO_WINDOW
+    kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+else:
+    kw["start_new_session"] = True
+
+proc = subprocess.Popen(cmd, **kw)
+log(f"spawned new gateway pid={proc.pid}")
+ready_deadline = time.monotonic() + 12.0
+while time.monotonic() < ready_deadline:
+    if proc.poll() is not None:
+        log(f"ERROR new gateway exited early code={proc.returncode}")
+        sys.exit(3)
+    if port_open(port):
+        log(f"OK gateway listening on :{port} pid={proc.pid}")
+        sys.exit(0)
+    time.sleep(0.2)
+log(f"WARN gateway :{port} not ready within 12s pid={proc.pid}")
+"""
+
+
+def _spawn_detached_gateway_restart(base_dir, listen_port, old_pid, restart_cmd=None, logs_dir=LOGS_DIR, delay_s=0.8):
+    """拉起独立无窗重启助手，仅终止监听 listen_port 的旧网关进程并重启（绝不碰引擎/MCP/托盘）。"""
+    gw_py = os.path.join(base_dir, "gateway.py")
+    if restart_cmd is None:
+        extra_args = [a for a in sys.argv[1:] if a != "--selftest"]
+        restart_cmd = [sys.executable, gw_py, *extra_args]
+    cfg = {
+        "base_dir": base_dir,
+        "port": int(listen_port),
+        "old_pid": int(old_pid),
+        "delay_s": float(delay_s),
+        "cmd": list(restart_cmd),
+        "log_path": os.path.join(logs_dir, f"{int(listen_port)}_update_restart.log"),
+    }
+    kw = {
+        "cwd": base_dir,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+        "env": os.environ.copy(),
+    }
+    if os.name == "nt":
+        # 不混用 DETACHED_PROCESS 与 CREATE_NO_WINDOW
+        kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        kw["start_new_session"] = True
+    return subprocess.Popen([sys.executable, "-c", _RESTART_HELPER_CODE, json.dumps(cfg)], **kw)
+
+
+class GatewayUpdateManager:
+    """线程安全的网关快进更新状态机：仅允许固定只读/快进 Git 动作，严禁 reset --hard。"""
+
+    _CORE_PY_FILES = ("gateway.py", "cluster_mesh.py", "dashboard.py")
+
+    def __init__(
+        self,
+        base_dir,
+        node_role="follower",
+        listen_port=8081,
+        boot_id="",
+        restart_callback=None,
+        active_count_fn=None,
+        logs_dir=LOGS_DIR,
+    ):
+        self.base_dir = base_dir
+        self.node_role = str(node_role or "follower")
+        self.listen_port = int(listen_port or 8081)
+        self.boot_id = boot_id or secrets.token_hex(8)
+        self.restart_callback = restart_callback
+        self.active_count_fn = active_count_fn or (lambda: 0)
+        self.logs_dir = logs_dir
+        self._lock = threading.Lock()
+        self._state = {
+            "state": "idle",
+            "progress": 0,
+            "step": "idle",
+            "message": "就绪",
+            "node_role": self.node_role,
+            "old_head": "",
+            "new_head": "",
+            "old_sha": "",
+            "new_sha": "",
+            "boot_id": self.boot_id,
+            "updated": False,
+            "error": "",
+        }
+
+    def _set(self, **kwargs):
+        with self._lock:
+            self._state.update(kwargs)
+
+    def snapshot(self):
+        with self._lock:
+            return dict(self._state)
+
+    def status_payload(self):
+        git_commit, _ = cm.get_git_info(self.base_dir)
+        core_sha = cm.compute_core_sha256(self.base_dir)
+        out = self.snapshot()
+        out["git_commit"] = git_commit
+        out["core_sha256"] = core_sha
+        out["boot_id"] = self.boot_id
+        out["node_role"] = self.node_role
+        out["active_requests"] = int(self.active_count_fn() or 0)
+        return out
+
+    def _run_cmd(self, cmd, timeout_s=20.0):
+        env = os.environ.copy()
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        kw = {
+            "cwd": self.base_dir,
+            "capture_output": True,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "timeout": timeout_s,
+            "env": env,
+        }
+        if os.name == "nt":
+            kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        return subprocess.run(cmd, **kw)
+
+    def _git_head(self, short=False):
+        args = ["git", "rev-parse", "--short", "HEAD"] if short else ["git", "rev-parse", "HEAD"]
+        r = self._run_cmd(args, timeout_s=10.0)
+        return r.stdout.strip() if r.returncode == 0 else ""
+
+    def _merge_head_exists(self):
+        r = self._run_cmd(["git", "rev-parse", "--git-dir"], timeout_s=5.0)
+        if r.returncode != 0 or not r.stdout.strip():
+            return False
+        gdir = r.stdout.strip()
+        if not os.path.isabs(gdir):
+            gdir = os.path.join(self.base_dir, gdir)
+        return os.path.exists(os.path.join(gdir, "MERGE_HEAD"))
+
+    def _rollback_to(self, old_full_head):
+        if self._merge_head_exists():
+            try:
+                self._run_cmd(["git", "merge", "--abort"], timeout_s=15.0)
+            except Exception:
+                pass
+        cur = self._git_head(short=False)
+        if old_full_head and cur and cur != old_full_head:
+            self._run_cmd(["git", "reset", "--keep", old_full_head], timeout_s=15.0)
+
+    def _verify_after_pull(self, old_full_head, cur_full_head):
+        targets = list(self._CORE_PY_FILES)
+        try:
+            dr = self._run_cmd(["git", "diff", "--name-only", old_full_head, cur_full_head], timeout_s=10.0)
+            if dr.returncode == 0:
+                for line in dr.stdout.splitlines():
+                    rel = line.strip()
+                    if rel.endswith(".py") and rel not in targets:
+                        targets.append(rel)
+        except Exception:
+            pass
+        base_abs = os.path.abspath(self.base_dir)
+        with tempfile.TemporaryDirectory() as pyc_dir:
+            for idx, rel in enumerate(targets):
+                fp = os.path.abspath(os.path.join(self.base_dir, rel))
+                if not (fp == base_abs or fp.startswith(base_abs + os.sep)):
+                    continue
+                if os.path.isfile(fp):
+                    py_compile.compile(fp, cfile=os.path.join(pyc_dir, f"{idx}.pyc"), doraise=True)
+        chk_py = os.path.join(self.base_dir, "tools", "check_config.py")
+        if os.path.isfile(chk_py):
+            cr = self._run_cmd([sys.executable, chk_py], timeout_s=20.0)
+            if cr.returncode != 0:
+                detail = (cr.stderr or cr.stdout or "").strip()[:300]
+                raise RuntimeError(f"check_config.py 失败: {detail or f'exit {cr.returncode}'}")
+
+    def start(self, force=False):
+        with self._lock:
+            if self._state["state"] in ("running", "restarting"):
+                return {
+                    "started": False,
+                    "already_running": True,
+                    "needs_confirm": False,
+                    "status": dict(self._state),
+                }
+            active = int(self.active_count_fn() or 0)
+            if active > 0 and not force:
+                return {
+                    "started": False,
+                    "already_running": False,
+                    "needs_confirm": True,
+                    "active_requests": active,
+                    "status": dict(self._state),
+                }
+            self._state.update({
+                "state": "running",
+                "progress": 5,
+                "step": "starting",
+                "message": "正在初始化更新检查...",
+                "old_head": "",
+                "new_head": "",
+                "old_sha": "",
+                "new_sha": "",
+                "updated": False,
+                "error": "",
+            })
+            snap = dict(self._state)
+        t = threading.Thread(target=self._run_update, daemon=True, name="gw-update")
+        t.start()
+        return {"started": True, "already_running": False, "needs_confirm": False, "status": snap}
+
+    def _run_update(self):
+        old_full_head = ""
+        old_head = ""
+        old_sha = ""
+        try:
+            self._set(progress=10, step="check_clean", message="检查工作区洁净度...")
+            old_full_head = self._git_head(short=False)
+            old_head = self._git_head(short=True) or "unknown"
+            old_sha = cm.compute_core_sha256(self.base_dir)
+            self._set(old_head=old_head, old_sha=old_sha)
+            st = self._run_cmd(["git", "status", "--short"], timeout_s=10.0)
+            if st.returncode != 0:
+                err = (st.stderr or st.stdout or "git status 失败").strip()[:300]
+                self._set(state="error", progress=10, step="check_clean", message="工作区检查失败", error=err)
+                return
+            if st.stdout.strip():
+                self._set(
+                    state="error", progress=10, step="check_clean",
+                    message="工作区存在未提交改动，已中止更新",
+                    error="检测到未提交改动，请先处理本地改动后再更新（绝不自动覆盖）。",
+                )
+                return
+
+            self._set(progress=30, step="fetch", message="正在获取远端 origin/main 信息...")
+            try:
+                ft = self._run_cmd(["git", "fetch", "origin", "main"], timeout_s=25.0)
+            except subprocess.TimeoutExpired:
+                self._set(state="error", progress=30, step="fetch", message="拉取远端超时", error="git fetch origin main 超时（25s），请检查网络后重试。")
+                return
+            if ft.returncode != 0:
+                err = (ft.stderr or ft.stdout or "git fetch 失败").strip()[:300]
+                self._set(state="error", progress=30, step="fetch", message="获取远端失败", error=err)
+                return
+
+            self._set(progress=50, step="compare", message="正在对比本地与远端提交...")
+            rl = self._run_cmd(["git", "rev-list", "--left-right", "--count", "HEAD...origin/main"], timeout_s=10.0)
+            if rl.returncode != 0:
+                err = (rl.stderr or rl.stdout or "版本对比失败").strip()[:300]
+                self._set(state="error", progress=50, step="compare", message="版本对比失败", error=err)
+                return
+            parts = rl.stdout.strip().split()
+            if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+                self._set(state="error", progress=50, step="compare", message="版本对比输出异常", error=rl.stdout.strip()[:200])
+                return
+            ahead, behind = int(parts[0]), int(parts[1])
+            if behind == 0:
+                msg = f"当前已是最新（{old_head} · {old_sha}）"
+                if ahead > 0:
+                    msg += f"（本地领先远端 {ahead} 个提交）"
+                self._set(
+                    state="up_to_date", progress=100, step="up_to_date",
+                    message=msg, new_head=old_head, new_sha=old_sha, updated=False, error="",
+                )
+                return
+
+            self._set(progress=62, step="pull", message=f"发现 {behind} 个新提交，正在快进拉取...")
+            try:
+                pl = self._run_cmd(["git", "pull", "--ff-only", "origin", "main"], timeout_s=30.0)
+            except subprocess.TimeoutExpired:
+                if self._merge_head_exists():
+                    self._rollback_to(old_full_head)
+                self._set(state="error", progress=62, step="pull", message="快进拉取超时", error="git pull --ff-only origin main 超时（30s）。")
+                return
+            cur_full_head = self._git_head(short=False)
+            if pl.returncode != 0:
+                if old_full_head and cur_full_head and cur_full_head != old_full_head:
+                    self._rollback_to(old_full_head)
+                elif self._merge_head_exists():
+                    self._run_cmd(["git", "merge", "--abort"], timeout_s=15.0)
+                err = (pl.stderr or pl.stdout or "git pull --ff-only 失败").strip()[:300]
+                self._set(state="error", progress=62, step="pull", message="快进拉取失败（未重启）", error=err)
+                return
+            if old_full_head and cur_full_head == old_full_head:
+                msg = f"当前已是最新（{old_head} · {old_sha}）"
+                self._set(
+                    state="up_to_date", progress=100, step="up_to_date",
+                    message=msg, new_head=old_head, new_sha=old_sha, updated=False, error="",
+                )
+                return
+
+            self._set(progress=76, step="verify", message="正在执行语法编译与配置门禁校验...")
+            try:
+                self._verify_after_pull(old_full_head, cur_full_head)
+            except Exception as exc:
+                # 仅在 pull 之后 HEAD 已相对 old_head 变动时执行回滚
+                if old_full_head and cur_full_head and cur_full_head != old_full_head:
+                    try:
+                        self._rollback_to(old_full_head)
+                    except Exception:
+                        pass
+                cm.get_git_info(self.base_dir, force=True)
+                rb_sha = cm.compute_core_sha256(self.base_dir)
+                self._set(
+                    state="error", progress=76, step="rollback",
+                    message=f"校验失败，已自动回滚至 {old_head}",
+                    new_head=old_head, new_sha=rb_sha, updated=False,
+                    error=str(exc)[:300],
+                )
+                return
+
+            new_head, _ = cm.get_git_info(self.base_dir, force=True)
+            new_sha = cm.compute_core_sha256(self.base_dir)
+            self._set(
+                state="restarting", progress=88, step="restarting",
+                message=f"校验通过，正在重启 {self.listen_port} 网关...",
+                new_head=new_head, new_sha=new_sha, updated=True, error="",
+            )
+            cb = self.restart_callback
+            if cb is None:
+                _spawn_detached_gateway_restart(
+                    self.base_dir, self.listen_port, os.getpid(), logs_dir=self.logs_dir,
+                )
+            else:
+                cb(os.getpid())
+        except Exception as exc:
+            self._set(
+                state="error", step="error",
+                message="更新过程发生异常",
+                error=f"{type(exc).__name__}: {exc}"[:300],
+            )
+
+
 class ExclusiveThreadingHTTPServer(ThreadingMixIn, HTTPServer):
     daemon_threads = True
     allow_reuse_address = os.name != "nt"
@@ -2860,6 +3330,15 @@ class StrataGatewayServer(ExclusiveThreadingHTTPServer):
         self.ctx_guard = ContextGuard(self.backend_host, self.backend_port, self.backend_api_key, self.pruning_cfg)
         self.prefix_diag = PrefixDiagnostics()
         self.mesh = cm.ClusterMesh(node_cfg, base_dir=base_dir)
+        self.boot_id = secrets.token_hex(8)
+        listen_port = int(net.get("listen_port", 8081))
+        self.updater = GatewayUpdateManager(
+            base_dir=base_dir,
+            node_role=node_cfg.get("node_role", "follower"),
+            listen_port=listen_port,
+            boot_id=self.boot_id,
+            active_count_fn=lambda: int(self.queue.snapshot().get("active_text") or 0) + int(self.queue.snapshot().get("queue_length") or 0),
+        )
         self.runtime_lock = threading.Lock()
         self.runtime_stats = {"guard_triggers": 0, "guard_saved_tokens": 0, "loop_soft": 0, "loop_hard": 0, "cont_rounds": 0}
         self.auto_counts = {}
@@ -2966,6 +3445,33 @@ class GatewayHandler(BaseHTTPRequestHandler):
         res = self._auth_full(is_mesh_verified=False)
         return (res[0], res[1]["client_label"]) if res is not None else None
 
+    def _check_update_access(self, require_confirm=False):
+        client_ip = self.client_address[0] if self.client_address else ""
+        if not _is_private_or_local_ip(client_ip):
+            self._send_error_json(403, "仅允许本机回环或私有局域网访问更新接口")
+            return False
+        if not require_confirm:
+            return True
+        if str(self.headers.get("X-Strata-Update-Confirm") or "").strip() != "1":
+            self._send_error_json(403, "缺少更新确认请求头 X-Strata-Update-Confirm: 1")
+            return False
+        sec_site = str(self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sec_site and sec_site not in ("same-origin", "none"):
+            self._send_error_json(403, "拒绝跨站更新请求")
+            return False
+        host_hdr = str(self.headers.get("Host") or "").strip()
+        origin = self.headers.get("Origin")
+        referer = self.headers.get("Referer")
+        if origin is not None:
+            if not _is_same_origin_url(origin, host_hdr):
+                self._send_error_json(403, "拒绝跨源更新请求（Origin 不匹配）")
+                return False
+        elif referer is not None:
+            if not _is_same_origin_url(referer, host_hdr):
+                self._send_error_json(403, "拒绝跨源更新请求（Referer 不匹配）")
+                return False
+        return True
+
     def do_OPTIONS(self):
         self.send_response(204)
         self._send_cors()
@@ -3021,6 +3527,12 @@ class GatewayHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(html_txt)))
             self.end_headers()
             self.wfile.write(html_txt)
+            return
+
+        if path == "/api/update/status":
+            if not self._check_update_access(require_confirm=False):
+                return
+            self._send_json(200, srv.updater.status_payload())
             return
 
         if path == "/api/ports":
@@ -3231,6 +3743,30 @@ class GatewayHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         t0 = time.time()
         srv = self.server
+        path = urlparse(self.path).path.rstrip("/") or "/"
+        if path == "/api/update/start":
+            if not self._check_update_access(require_confirm=True):
+                return
+            try:
+                raw_body = self._read_body()
+                payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+            except Exception as e:
+                self._send_error_json(400, f"Invalid JSON body: {e}")
+                return
+            if not isinstance(payload, dict):
+                self._send_error_json(400, "Request body must be a JSON object")
+                return
+            extra_keys = [k for k in payload.keys() if k != "force"]
+            if extra_keys:
+                self._send_error_json(400, f"不接受额外参数: {', '.join(extra_keys)}")
+                return
+            force = payload.get("force", False)
+            if not isinstance(force, bool):
+                self._send_error_json(400, "force 必须为布尔值")
+                return
+            res = srv.updater.start(force=force)
+            self._send_json(200, res)
+            return
         # 任何携带跨机标识或跳数头的 POST 请求，必须先通过恒定时间 cluster_id + secret 双向校验
         is_mesh_req = any(self.headers.get(h) for h in ("X-Strata-Hop", "X-Cluster-ID", "X-Cluster-Token", "X-Strata-Origin-Node"))
         if is_mesh_req:
@@ -3248,7 +3784,6 @@ class GatewayHandler(BaseHTTPRequestHandler):
         origin_ip_tag = ident["origin_ip_tag"]
         via_mesh = ident["via_mesh"]
         bill_bucket = f"{origin_ip_tag}:{kid}"
-        path = urlparse(self.path).path.rstrip("/") or "/"
         # 兼容 /v1/v1/* 错误前缀
         if path.startswith("/v1/v1/"):
             path = path[3:]

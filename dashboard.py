@@ -76,6 +76,19 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     font-family: var(--mono); text-decoration: none; transition: all 0.2s;
   }
   .btn:hover { background: rgba(0,240,255,0.15); border-color: var(--accent); color: #fff; }
+  .btn:disabled { opacity: 0.55; cursor: not-allowed; }
+  .btn-update { border-color: rgba(0,240,255,0.35); color: #e0faff; }
+  .btn-update.has-update { border-color: rgba(250,204,21,0.7); box-shadow: 0 0 12px rgba(250,204,21,0.22); }
+  .update-bar-panel {
+    background: rgba(10, 15, 26, 0.90); border: 1px solid rgba(0,240,255,0.28);
+    border-radius: 12px; padding: 11px 16px; margin-bottom: 14px;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.45);
+  }
+  .update-bar-track { width: 100%; height: 8px; background: rgba(255,255,255,0.09); border-radius: 4px; overflow: hidden; }
+  .update-bar-fill { height: 100%; width: 0%; border-radius: 4px; background: linear-gradient(90deg, #38bdf8, #00f0ff); transition: width 0.35s ease; }
+  .update-bar-fill.restarting { background: linear-gradient(90deg, #00f0ff, #b026ff); animation: pulse 1.6s infinite; }
+  .update-bar-fill.success { background: linear-gradient(90deg, #00ff9d, #00f0ff); }
+  .update-bar-fill.error { background: linear-gradient(90deg, #ff9900, #ff3366); }
   .pill {
     display: inline-flex; align-items: center; gap: 7px; padding: 5px 11px;
     border-radius: 8px; font-size: 12px; background: rgba(0,0,0,0.42);
@@ -199,8 +212,17 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <div class="pill"><span class="dot dot-blue" id="mesh-dot"></span><span id="hdr-mesh">Mesh: 探测中</span></div>
       <a href="__BACKEND_URL__/" target="_blank" class="btn">💬 原生 WebUI</a>
       <button class="btn" onclick="refreshAll()">⚡ 刷新</button>
+      <button class="btn btn-update" id="btn-update-gw" onclick="triggerGatewayUpdate(false)">🔄 一键更新网关<span id="update-new-badge" class="badge badge-warn" style="display:none;margin-left:6px;padding:1px 5px;font-size:10px;">有新版本</span></button>
       <button class="btn" onclick="exportStats()">📦 导出 JSON</button>
     </div>
+  </div>
+
+  <div class="update-bar-panel" id="update-bar-panel" style="display:none;">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;font-size:12px;margin-bottom:7px;">
+      <span id="update-bar-msg" style="color:var(--text);">准备检查更新...</span>
+      <span id="update-bar-pct" style="font-family:var(--mono);color:var(--accent);font-weight:700;">0%</span>
+    </div>
+    <div class="update-bar-track"><div class="update-bar-fill" id="update-bar-fill"></div></div>
   </div>
 
   <div class="hud">
@@ -470,6 +492,15 @@ function renderMesh(mesh) {
   }
 
   const onlinePeers = peers.filter(p => p.online).length;
+  const updBtn = document.getElementById('btn-update-gw');
+  const updBadge = document.getElementById('update-new-badge');
+  const hasNewFromMaintainer = peers.some(p =>
+    p.online && p.node_role === 'maintainer' && p.core_sha256 && p.core_sha256 !== '-' && p.core_sha256 !== local.core_sha256
+  ) || (local.node_role === 'follower' && Boolean(mesh.has_drift));
+  if (updBtn && updBadge) {
+    updBtn.classList.toggle('has-update', hasNewFromMaintainer);
+    updBadge.style.display = hasNewFromMaintainer ? 'inline-block' : 'none';
+  }
   if (mesh.has_drift) {
     sum.className = 'badge badge-warn';
     sum.innerText = '⚠️ 检测到版本漂移';
@@ -696,6 +727,161 @@ async function refreshPorts() {
     document.getElementById('ports-ts').innerText = '更新于 ' + new Date().toLocaleTimeString();
     document.getElementById('ports-grid').innerHTML = (d.ports || []).map(p => `<div class="port-box"><div style="font-size:13px;font-weight:700;">${p.online ? '🟢' : '🔴'} ${esc(p.port)} <span style="font-size:11px;color:var(--text-muted);font-weight:400;">${esc(p.name)}</span></div><div style="font-size:11px;color:var(--text-muted);margin-top:3px;">${esc(p.role || '')}</div><div style="font-size:10.5px;color:#38bdf8;font-family:var(--mono);margin-top:3px;">${esc(p.endpoint || '')}</div></div>`).join('');
   } catch (e) {}
+}
+
+let updatePollTimer = null;
+let updateResetTimer = null;
+let updateRestartState = { active: false, bootId: '', oldHead: '', newHead: '', deadline: 0, pct: 88 };
+
+function setUpdateBar(pct, msg, cls) {
+  const panel = document.getElementById('update-bar-panel');
+  const fill = document.getElementById('update-bar-fill');
+  const msgEl = document.getElementById('update-bar-msg');
+  const pctEl = document.getElementById('update-bar-pct');
+  if (panel) panel.style.display = 'block';
+  const clamped = Math.max(0, Math.min(100, Math.round(Number(pct) || 0)));
+  if (fill) {
+    fill.style.width = clamped + '%';
+    fill.className = 'update-bar-fill' + (cls ? ' ' + cls : '');
+  }
+  if (msgEl) msgEl.innerText = msg || '';
+  if (pctEl) pctEl.innerText = clamped + '%';
+}
+
+function stopUpdatePoll() {
+  if (updatePollTimer) { clearInterval(updatePollTimer); updatePollTimer = null; }
+}
+
+function setUpdateBtnDisabled(disabled) {
+  const btn = document.getElementById('btn-update-gw');
+  if (btn) btn.disabled = Boolean(disabled);
+}
+
+function resetUpdateUiLater(delayMs) {
+  if (updateResetTimer) clearTimeout(updateResetTimer);
+  updateResetTimer = setTimeout(() => { setUpdateBtnDisabled(false); }, delayMs);
+}
+
+async function pollUpdateStatus() {
+  if (updateRestartState.active && Date.now() > updateRestartState.deadline) {
+    stopUpdatePoll();
+    updateRestartState.active = false;
+    setUpdateBar(95, '❌ 重启等待超时（超过 30s 未恢复响应），请手动检查托盘或网关日志', 'error');
+    setUpdateBtnDisabled(false);
+    return;
+  }
+  try {
+    const res = await fetch('/api/update/status', { cache: 'no-store' });
+    if (!res.ok) {
+      if (updateRestartState.active) {
+        updateRestartState.pct = Math.min(95, updateRestartState.pct + 1);
+        setUpdateBar(updateRestartState.pct, '网关正在切换重启中，等待恢复响应...', 'restarting');
+      }
+      return;
+    }
+    const d = await res.json();
+    if (updateRestartState.active) {
+      const bootChanged = Boolean(d.boot_id && updateRestartState.bootId && d.boot_id !== updateRestartState.bootId);
+      const headReady = Boolean(updateRestartState.newHead && d.git_commit === updateRestartState.newHead && d.state === 'idle');
+      if (bootChanged || headReady) {
+        stopUpdatePoll();
+        const oldH = updateRestartState.oldHead || '-';
+        const newH = updateRestartState.newHead || d.git_commit || '-';
+        updateRestartState.active = false;
+        setUpdateBar(100, `🎉 更新成功（${oldH} → ${newH}），正在刷新...`, 'success');
+        setTimeout(() => { location.reload(); }, 800);
+        return;
+      }
+      updateRestartState.pct = Math.min(95, updateRestartState.pct + 1);
+      setUpdateBar(updateRestartState.pct, d.message || '校验通过，正在重启网关...', 'restarting');
+      return;
+    }
+    if (d.state === 'running') {
+      setUpdateBar(d.progress || 10, d.message || '正在执行更新...', '');
+    } else if (d.state === 'up_to_date') {
+      stopUpdatePoll();
+      const head = d.new_head || d.git_commit || '-';
+      const sha = d.new_sha || d.core_sha256 || '-';
+      const extra = (d.message && d.message.includes('本地领先')) ? ' ' + d.message.slice(d.message.indexOf('（本地领先')) : '';
+      setUpdateBar(100, `✅ 已是最新（${head} · ${sha}）${extra}`, 'success');
+      resetUpdateUiLater(2000);
+    } else if (d.state === 'restarting') {
+      updateRestartState = {
+        active: true,
+        bootId: d.boot_id || '',
+        oldHead: d.old_head || '',
+        newHead: d.new_head || '',
+        deadline: Date.now() + 30000,
+        pct: Math.max(88, Number(d.progress) || 88),
+      };
+      setUpdateBar(updateRestartState.pct, d.message || '校验通过，正在重启网关...', 'restarting');
+    } else if (d.state === 'error') {
+      stopUpdatePoll();
+      const errTxt = d.error ? `${d.message || '更新失败'}：${d.error}` : (d.message || '更新失败');
+      setUpdateBar(d.progress || 0, `❌ ${errTxt}`, 'error');
+      setUpdateBtnDisabled(false);
+    }
+  } catch (e) {
+    if (updateRestartState.active) {
+      updateRestartState.pct = Math.min(95, updateRestartState.pct + 1);
+      setUpdateBar(updateRestartState.pct, '网关正在重启（短暂断连重试中）...', 'restarting');
+    }
+  }
+}
+
+async function triggerGatewayUpdate(force) {
+  if (updateResetTimer) { clearTimeout(updateResetTimer); updateResetTimer = null; }
+  stopUpdatePoll();
+  updateRestartState.active = false;
+  setUpdateBtnDisabled(true);
+  setUpdateBar(5, '正在提交更新检查请求...', '');
+  try {
+    const res = await fetch('/api/update/start', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Strata-Update-Confirm': '1',
+      },
+      body: JSON.stringify(force ? { force: true } : {}),
+    });
+    const d = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const msg = (d.error && d.error.message) ? d.error.message : `HTTP ${res.status}`;
+      setUpdateBar(0, `❌ 无法启动更新：${msg}`, 'error');
+      setUpdateBtnDisabled(false);
+      return;
+    }
+    if (d.needs_confirm) {
+      const n = Number(d.active_requests) || 1;
+      const ok = window.confirm(`当前有 ${n} 个活跃或排队请求正在处理，确认仍要继续检查/更新网关吗？`);
+      if (ok) {
+        return triggerGatewayUpdate(true);
+      }
+      const panel = document.getElementById('update-bar-panel');
+      if (panel) panel.style.display = 'none';
+      setUpdateBtnDisabled(false);
+      return;
+    }
+    const st = d.status || {};
+    if (st.state === 'restarting') {
+      updateRestartState = {
+        active: true,
+        bootId: st.boot_id || '',
+        oldHead: st.old_head || '',
+        newHead: st.new_head || '',
+        deadline: Date.now() + 30000,
+        pct: Math.max(88, Number(st.progress) || 88),
+      };
+      setUpdateBar(updateRestartState.pct, st.message || '校验通过，正在重启网关...', 'restarting');
+    } else {
+      setUpdateBar(st.progress || 10, st.message || '正在检查更新...', '');
+    }
+    updatePollTimer = setInterval(pollUpdateStatus, 400);
+    pollUpdateStatus();
+  } catch (e) {
+    setUpdateBar(0, `❌ 请求更新接口失败：${e}`, 'error');
+    setUpdateBtnDisabled(false);
+  }
 }
 
 function refreshAll() { refreshStats(); refreshPorts(); }
