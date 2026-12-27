@@ -1507,6 +1507,15 @@ class DifficultyEngine:
                     user_query = txt
                     break
         if not user_query:
+            if tool_turns > 0:
+                if recent_err_cnt >= 2:
+                    label, sc, why = "deep_engineering", 5, f"连续工具报错x{recent_err_cnt}"
+                elif recent_err_cnt >= 1:
+                    label, sc, why = "agent_tool_err", 3, "工具报错堆栈"
+                else:
+                    label, sc, why = "agent_tool", 1, f"工具流转(第{tool_turns}轮)"
+                ef, bg, *_ = self._get_spec(label)
+                return label, ef, bg, sc, why
             ef, bg, *_ = self._get_spec("lightweight")
             return "lightweight", ef, bg, 0, "无人类提问"
 
@@ -1568,7 +1577,9 @@ class DifficultyEngine:
     def apply(self, body, task_header="", requested_model="", key_name="", sid="-"):
         if not isinstance(body, dict):
             return "chat", {"sid": sid, "effort": None, "sticky": False, "client_tiny_cap": False}
-        msgs = body.get("messages") or []
+        raw_msgs = body.get("messages") or []
+        is_responses_input = (not raw_msgs) and bool(body.get("input"))
+        msgs = _responses_input_to_messages(body.get("input")) if is_responses_input else raw_msgs
         req_low = str(requested_model or "").strip().lower()
         meta = {
             "sid": sid, "sticky": False, "effort": None, "score": None, "reason": "",
@@ -1610,11 +1621,16 @@ class DifficultyEngine:
         if not isinstance(ctk, dict):
             ctk = {}
         anth_th = body.get("thinking") if isinstance(body.get("thinking"), dict) else None
+        resp_reasoning = body.get("reasoning") if isinstance(body.get("reasoning"), dict) else None
+        resp_effort = resp_reasoning.get("effort") if (resp_reasoning is not None and resp_reasoning.get("effort") is not None) else None
+        resp_effort_off = (resp_effort is not None and str(resp_effort).strip().lower() in ("none", "off"))
+        has_explicit_effort = (body.get("reasoning_effort") is not None) or (resp_effort is not None)
         thinking_disabled = (
             inline_mode == "nothink"
             or ctk.get("enable_thinking") is False
             or body.get("enable_thinking") is False
             or (anth_th is not None and anth_th.get("type") == "disabled")
+            or resp_effort_off
             or (vp_cfg is not None and vp_cfg.get("enable_thinking") is False)
         )
         if inline_mode == "nothink":
@@ -1632,8 +1648,8 @@ class DifficultyEngine:
         if self.profile.get("preserve_thinking") and os.environ.get("STRATA_STRIP_THINKING", "0") != "1":
             ctk["preserve_thinking"] = True
             body["chat_template_kwargs"] = ctk
-        elif os.environ.get("STRATA_STRIP_THINKING", "0") == "1":
-            self._strip_hist_thinking(msgs)
+        elif os.environ.get("STRATA_STRIP_THINKING", "0") == "1" and not is_responses_input:
+            self._strip_hist_thinking(raw_msgs)
 
         # 显式 X-Task-Type 优先，其次虚拟档位，其次多维分类器 v8.0
         task = None
@@ -1664,7 +1680,7 @@ class DifficultyEngine:
             dyn_label, dyn_ef, dyn_bg, dyn_sc, dyn_why = self.classify(msgs)
             meta["score"] = dyn_sc
             meta["reason"] = dyn_why
-            if body.get("reasoning_effort") is None and not thinking_disabled:
+            if not has_explicit_effort and not thinking_disabled:
                 dyn_ef, dyn_bg, stuck = self._sticky(sid, dyn_ef, dyn_bg)
                 meta["sticky"] = stuck
             dyn_ef = cm.normalize_effort_for_profile(dyn_ef, self.profile) or dyn_ef
@@ -1688,6 +1704,11 @@ class DifficultyEngine:
                 body["reasoning_effort"] = norm
             self._remember(sid, body["reasoning_effort"], body.get("reasoning_budget_tokens") or 0)
             meta["effort"] = body["reasoning_effort"]
+        elif resp_effort is not None and not thinking_disabled:
+            # 尊重并原样保留 Responses 客户端显式传入的 reasoning.effort
+            norm = cm.normalize_effort_for_profile(resp_effort, self.profile) or str(resp_effort)
+            self._remember(sid, norm, body.get("reasoning_budget_tokens") or 0)
+            meta["effort"] = str(resp_effort)
         elif not thinking_disabled:
             ef_val = cm.normalize_effort_for_profile(fields.get("reasoning_effort"), self.profile)
             if ef_val:
@@ -1696,14 +1717,14 @@ class DifficultyEngine:
             if body.get("reasoning_budget_tokens") is None and fields.get("reasoning_budget_tokens"):
                 body["reasoning_budget_tokens"] = int(fields["reasoning_budget_tokens"])
         else:
-            meta["effort"] = "off"
+            meta["effort"] = str(resp_effort) if resp_effort_off else "off"
 
         for k in ("temperature", "top_p", "top_k", "min_p", "presence_penalty"):
             if body.get(k) is None and fields.get(k) is not None:
                 body[k] = fields[k]
         if meta["output_budget"] is None:
             meta["output_budget"] = int(fields.get("max_tokens", default_mt))
-        if body.get("max_tokens") is None and body.get("max_completion_tokens") is None:
+        if body.get("max_tokens") is None and body.get("max_completion_tokens") is None and not (is_responses_input and body.get("max_output_tokens") is not None):
             body["max_tokens"] = int(fields.get("max_tokens", default_mt))
         return task, meta
 
@@ -1910,14 +1931,164 @@ def detect_assistant_text_loop(msgs):
     return len(tail), bodies[-1][:120], len(variants)
 
 
+FUNCTIONS_EXEC_CUSTOM_HINT = (
+    'Tool schema note: Call functions.exec as a custom tool '
+    '(namespace="functions", name="exec") with raw JavaScript code calling '
+    'tools.exec_command(...), NOT as a JSON function_call like {"command": "..."}.'
+)
+
+
+def _resp_output_text(val):
+    if isinstance(val, str):
+        return val
+    if isinstance(val, (list, dict)):
+        return _extract_text(val) or json.dumps(val, ensure_ascii=False)
+    return str(val or "")
+
+
+def _responses_input_to_messages(inp):
+    """将 /v1/responses input 转为只读消息视图供难度引擎分类（不写回请求体）。"""
+    if isinstance(inp, str):
+        return [{"role": "user", "content": inp}] if inp.strip() else []
+    if not isinstance(inp, list):
+        return []
+    out = []
+    for item in inp:
+        if not isinstance(item, dict):
+            continue
+        t = item.get("type")
+        if t == "reasoning":
+            continue
+        if t in ("function_call", "custom_tool_call"):
+            raw_name = item.get("name") or ""
+            ns = item.get("namespace")
+            full_name = f"{ns}.{raw_name}" if ns and raw_name else raw_name
+            payload = item.get("arguments") if t == "function_call" else item.get("input")
+            out.append({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"function": {"name": full_name, "arguments": payload}}],
+            })
+        elif t in ("function_call_output", "custom_tool_call_output"):
+            out.append({"role": "tool", "content": _resp_output_text(item.get("output"))})
+        elif item.get("role") in ("user", "assistant", "system", "developer", "tool", "function"):
+            out.append({"role": item["role"], "content": item.get("content", "")})
+    return out
+
+
+def apply_responses_sampling(body):
+    """对 /v1/responses 注入稳妥默认采样（倒序跳过注入块与 reasoning，零 Prefix Cache 损耗）。"""
+    if not isinstance(body, dict):
+        return
+    inp = body.get("input")
+    is_tool_turn = False
+    if isinstance(inp, list):
+        for item in reversed(inp):
+            if not isinstance(item, dict):
+                continue
+            t = item.get("type")
+            if t == "reasoning":
+                continue
+            if item.get("role") == "user" and _is_injected_block(_extract_text(item.get("content"))):
+                continue
+            if t in ("function_call_output", "custom_tool_call_output"):
+                is_tool_turn = True
+            break
+    if body.get("temperature") is None:
+        body["temperature"] = 0.7
+    if body.get("top_p") is None:
+        body["top_p"] = 0.90 if is_tool_turn else 0.95
+    if body.get("top_k") is None:
+        body["top_k"] = 20
+    if body.get("presence_penalty") is None:
+        body["presence_penalty"] = 0.3
+
+
+def _has_custom_functions_exec(tools_obj, inherited_ns=""):
+    if not isinstance(tools_obj, list):
+        return False
+    for t in tools_obj:
+        if not isinstance(t, dict):
+            continue
+        t_type = str(t.get("type") or "")
+        if t_type == "namespace" and isinstance(t.get("tools"), list):
+            if _has_custom_functions_exec(t["tools"], inherited_ns=str(t.get("name") or inherited_ns)):
+                return True
+            continue
+        ns = str(t.get("namespace") or inherited_ns)
+        if ns == "functions" and str(t.get("name") or "") == "exec" and t_type == "custom":
+            desc = str(t.get("description") or "")
+            fmt = t.get("format")
+            fmt_s = json.dumps(fmt, ensure_ascii=False) if isinstance(fmt, (dict, list)) else str(fmt or "")
+            blob = f"{desc} {fmt_s}".lower()
+            if "tools.exec_command" in blob or "lark" in blob:
+                return True
+    return False
+
+
+def apply_responses_custom_exec_hint(body):
+    """仅当声明 functions.exec custom JS 工具时，幂等追加单行提示到 instructions 末尾。"""
+    if not isinstance(body, dict):
+        return False
+    found = _has_custom_functions_exec(body.get("tools"))
+    if not found and isinstance(body.get("input"), list):
+        for item in body["input"]:
+            if not isinstance(item, dict):
+                continue
+            if _has_custom_functions_exec(item.get("additional_tools")):
+                found = True
+                break
+            if item.get("type") == "additional_tools" and _has_custom_functions_exec(item.get("tools")):
+                found = True
+                break
+    if not found:
+        return False
+    instr = body.get("instructions")
+    if instr is None:
+        body["instructions"] = FUNCTIONS_EXEC_CUSTOM_HINT
+        return True
+    if not isinstance(instr, str):
+        return False
+    if FUNCTIONS_EXEC_CUSTOM_HINT in instr:
+        return False
+    body["instructions"] = (instr.rstrip() + "\n" + FUNCTIONS_EXEC_CUSTOM_HINT) if instr.strip() else FUNCTIONS_EXEC_CUSTOM_HINT
+    return True
+
+
+def check_responses_loop_block(rg, loop_warn, loop_block, text_loop_block):
+    """判定 /v1/responses 四路告警与 409 硬熔断（loop_block==0 时绝不拦截 exact/error/name）。"""
+    exact_n = rg["exact"][1]
+    name_n = rg["name"][1]
+    err_n = rg["error"][1]
+    txt_n = rg["text"][0]
+    warn_hit = (
+        (loop_warn > 0 and (exact_n >= loop_warn or err_n >= loop_warn or txt_n >= loop_warn))
+        or name_n >= 8
+    )
+    reasons = []
+    if loop_block > 0 and exact_n >= loop_block:
+        reasons.append(f"exact={exact_n}")
+    if loop_block > 0 and err_n >= loop_block:
+        reasons.append(f"error={err_n}")
+    if loop_block > 0 and name_n >= max(45, loop_block * 9):
+        reasons.append(f"name={name_n}")
+    if text_loop_block > 0 and txt_n >= text_loop_block:
+        reasons.append(f"text_rep={txt_n}")
+    return warn_hit, bool(reasons), ", ".join(reasons)
+
+
 def detect_responses_loop_guards(inp):
     empty = {"exact": (None, 0), "name": (None, 0), "error": (None, 0), "text": (0, "", 0)}
     if not isinstance(inp, list) or not inp:
         return empty
     exact_sigs, call_names, err_sigs, bodies = [], [], [], []
+    scanned = 0
     for item in reversed(inp):
         if not isinstance(item, dict):
             continue
+        scanned += 1
+        if scanned > 200:
+            break
         role, t = item.get("role"), item.get("type")
         if role == "user":
             if _is_injected_block(_extract_text(item.get("content"))):
@@ -1930,7 +2101,7 @@ def detect_responses_loop_guards(inp):
             if fn:
                 call_names.append(fn)
         elif t in ("function_call_output", "custom_tool_call_output"):
-            out_s = re.sub(r"\s+", " ", _extract_text(item.get("output")).strip())
+            out_s = re.sub(r"\s+", " ", _resp_output_text(item.get("output")).strip())
             sig = out_s[:160] if (out_s and (_RESP_ERR_RE.search(out_s) or out_s.lower().startswith(("error:", "fatal ")))) else None
             err_sigs.append(sig)
         elif role == "assistant" and t in (None, "message"):
@@ -3214,19 +3385,21 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     self._send_error_json(409, f"检测到重复循环 (exact={exact_n}, text_rep={txt_n})")
                     return
         elif proto == "responses":
+            apply_responses_custom_exec_hint(body)
+            apply_responses_sampling(body)
             rg = detect_responses_loop_guards(body.get("input"))
-            loop_warn = srv.loop_warn
-            loop_block = srv.loop_block
-            text_loop_block = srv.text_loop_block
-            if loop_warn > 0 and (rg["exact"][1] >= loop_warn or rg["error"][1] >= loop_warn or rg["text"][0] >= loop_warn):
+            warn_hit, hard_hit, hard_reason = check_responses_loop_block(
+                rg, srv.loop_warn, srv.loop_block, srv.text_loop_block,
+            )
+            if warn_hit:
                 with srv.runtime_lock:
                     srv.runtime_stats["loop_soft"] += 1
                 LOG.write_line("gateway", f"[LOOP-RESP] sid={upstream_sid} {rg}")
-                if (loop_block > 0 and rg["exact"][1] >= loop_block) or (text_loop_block > 0 and rg["text"][0] >= text_loop_block):
-                    with srv.runtime_lock:
-                        srv.runtime_stats["loop_hard"] += 1
-                    self._send_error_json(409, f"检测到 Responses 重复循环 ({rg})")
-                    return
+            if hard_hit:
+                with srv.runtime_lock:
+                    srv.runtime_stats["loop_hard"] += 1
+                self._send_error_json(409, f"检测到 Responses 重复循环 ({hard_reason})")
+                return
 
         # 自适应难度分级 + 思考/输出解耦
         task_label, adapt_meta = srv.difficulty.apply(
