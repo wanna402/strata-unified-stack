@@ -590,6 +590,27 @@ async function refreshStats() {
     document.getElementById('slots-grid').innerHTML = slots.length ? slots.map(s => `<div class="slot-card"><div style="display:flex;justify-content:space-between;font-weight:700;font-size:12px;"><span>Slot #${s.slot_num}</span><span style="color:${s.is_active ? '#00ff9d' : '#94a3b8'};">${esc((s.stage||'idle').toUpperCase())}</span></div><div style="font-size:11px;color:var(--text-muted);font-family:var(--mono);margin-top:4px;">Prompt ${fmt(s.n_prompt)} / ${fmtCtx(s.n_ctx)} (${s.ctx_pct||0}%)</div><div class="gpu-bar-wrap"><div class="gpu-bar-fill" style="width:${Math.min(100, s.ctx_pct||0)}%;"></div></div></div>`).join('') : '<div style="color:var(--text-muted);font-size:12px;">暂无槽位数据</div>';
 
     // Auto spec table
+    const TASK_LABELS = {
+      math_algorithm: '🧮 数理与审计',
+      deep_engineering: '🔥 深度攻坚',
+      coding_standard: '🎯 常规编码',
+      agent_tool_err: '🩺 工具排错',
+      general_balanced: '⚖️ 常规分析',
+      agent_tool: '🔧 工具流转',
+      lightweight: '🪶 轻量问答',
+      quick_reply: '⚡ 极速短答',
+      coding: '🎯 编程开发',
+      math: '🧮 数学逻辑',
+      tools: '🔧 工具调用',
+      rag: '📚 知识检索',
+      writing: '✍️ 文学创作',
+      chat: '💬 通用对话',
+    };
+    const fmtTask = t => {
+      if (!t) return '-';
+      const key = String(t).replace(/^auto:/, '');
+      return TASK_LABELS[key] || String(t);
+    };
     const aspec = d.auto_spec || {};
     const acounts = d.auto_counts || {};
     document.getElementById('auto-tier-tag').innerText = d.model_family || '-';
@@ -597,7 +618,7 @@ async function refreshStats() {
     document.getElementById('auto-tbody').innerHTML = order.map(k => {
       const sp = aspec[k] || {};
       const cnt = acounts[k] || 0;
-      return `<tr style="${cnt ? '' : 'opacity:0.65;'}"><td>${esc(k)}</td><td>${esc(sp.effort||'-')} / ${fmt(sp.budget||0)}</td><td>${sp.temperature ?? '-'} / ${sp.top_p ?? '-'}</td><td style="color:${cnt ? '#00f0ff' : 'var(--text-muted)'};font-weight:700;">${cnt}</td></tr>`;
+      return `<tr style="${cnt ? '' : 'opacity:0.65;'}"><td title="${esc(k)}">${esc(TASK_LABELS[k] || k)}</td><td>${esc(sp.effort||'-')} / ${fmt(sp.budget||0)}</td><td>${sp.temperature ?? '-'} / ${sp.top_p ?? '-'}</td><td style="color:${cnt ? '#00f0ff' : 'var(--text-muted)'};font-weight:700;">${cnt}</td></tr>`;
     }).join('');
 
     // Recent table
@@ -605,7 +626,7 @@ async function refreshStats() {
     document.getElementById('recent-tag').innerText = `最近 ${rec.length} 条`;
     document.getElementById('recent-tbody').innerHTML = rec.length ? rec.map(r => {
       const hr = r.prompt_tokens > 0 ? ((r.cached_tokens || 0) / r.prompt_tokens * 100).toFixed(0) + '%' : '-';
-      return `<tr><td>${esc(r.t || '-')}</td><td><span class="key-pill">${esc(r.client_name || r.key || '-')}</span></td><td>${esc(r.route || 'local')}</td><td>${esc(r.task || '-')}</td><td>${fmt(r.prompt_tokens)} / ${fmt(r.completion_tokens)} (${hr})</td><td>${r.trimmed ? '✂️ 裁剪' : (r.status || 'OK')}</td><td>${esc(r.ttft || '-')} / ${esc(r.tps || '-')}</td><td>${r.ms || 0}ms</td></tr>`;
+      return `<tr><td>${esc(r.t || '-')}</td><td><span class="key-pill">${esc(r.client_name || r.key || '-')}</span></td><td>${esc(r.route || 'local')}</td><td title="${esc(r.task || '')}">${esc(fmtTask(r.task))}</td><td>${fmt(r.prompt_tokens)} / ${fmt(r.completion_tokens)} (${hr})</td><td>${r.trimmed ? '✂️ 裁剪' : (r.status || 'OK')}</td><td>${esc(r.ttft || '-')} / ${esc(r.tps || '-')}</td><td>${r.ms || 0}ms</td></tr>`;
     }).join('') : '<tr><td colspan="8" style="text-align:center;color:var(--text-muted);">暂无请求记录</td></tr>';
 
     if (d.mesh) renderMesh(d.mesh);
