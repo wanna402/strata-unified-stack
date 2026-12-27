@@ -3045,16 +3045,16 @@ class GatewayHandler(BaseHTTPRequestHandler):
         req_model = str(body.get("model") or "")
         is_stream = bool(body.get("stream", False))
 
-        # 插件按需处理（缺失静默跳过）
+        # 插件按需处理（缺失静默跳过；原地修改函数返回 bool/统计 dict，不可覆盖 body）
         if proto == "responses" and srv.plugins.zcode_translate_responses:
             try:
-                body = srv.plugins.zcode_translate_responses(body)
+                srv.plugins.zcode_translate_responses(body)
             except Exception:
                 pass
         elif proto == "chat" and srv.plugins.hermes_is_chat and srv.plugins.hermes_translate_system:
             try:
                 if srv.plugins.hermes_is_chat(body):
-                    body = srv.plugins.hermes_translate_system(body)
+                    srv.plugins.hermes_translate_system(body)
             except Exception:
                 pass
         if srv.plugins.hermes_tools_zh and proto == "chat":
