@@ -2818,6 +2818,76 @@ def adjust_usage_for_client(usage_obj, guard_triggered=False, guard_saved=0):
     return out
 
 
+def _extract_usage_owner(payload):
+    """定位 Chat / Anthropic / Responses（含嵌套 response.usage）中持有非空 usage 字典的对象。"""
+    if not isinstance(payload, dict):
+        return None, None
+    u_top = payload.get("usage")
+    if isinstance(u_top, dict) and u_top:
+        return payload, u_top
+    msg = payload.get("message")
+    if isinstance(msg, dict) and isinstance(msg.get("usage"), dict) and msg["usage"]:
+        return msg, msg["usage"]
+    resp = payload.get("response")
+    if isinstance(resp, dict) and isinstance(resp.get("usage"), dict) and resp["usage"]:
+        return resp, resp["usage"]
+    return None, None
+
+
+def _parse_usage_tokens(usage_obj, prev_p=0, prev_c=0, prev_cac=0, prev_reas=0):
+    """统一解析 prompt/completion/cached/reasoning token；保留已有正值避免被 0/None 覆盖。"""
+    if not isinstance(usage_obj, dict):
+        return prev_p, prev_c, prev_cac, prev_reas
+    p_tok = int(usage_obj.get("prompt_tokens") or usage_obj.get("input_tokens") or prev_p)
+    c_tok = int(usage_obj.get("completion_tokens") or usage_obj.get("output_tokens") or prev_c)
+    ptd = usage_obj.get("prompt_tokens_details") if isinstance(usage_obj.get("prompt_tokens_details"), dict) else {}
+    itd = usage_obj.get("input_tokens_details") if isinstance(usage_obj.get("input_tokens_details"), dict) else {}
+    otd = usage_obj.get("output_tokens_details") if isinstance(usage_obj.get("output_tokens_details"), dict) else {}
+    cac_tok = int(
+        ptd.get("cached_tokens")
+        or itd.get("cached_tokens")
+        or usage_obj.get("cache_read_input_tokens")
+        or prev_cac
+    )
+    reas_tok = int(otd.get("reasoning_tokens") or prev_reas)
+    return p_tok, c_tok, cac_tok, reas_tok
+
+
+def _update_usage_from_sse_event(evt_bytes, p_tok, c_tok, cac_tok, reas_tok):
+    """从完整 SSE 事件块提取 usage，兼容单行/多行 data:（有或无空格）及嵌套 response.usage。"""
+    data_lines = []
+    for ln in evt_bytes.decode("utf-8", errors="ignore").splitlines():
+        s = ln.strip()
+        if not s.startswith("data:"):
+            continue
+        d = s[5:]
+        if d.startswith(" "):
+            d = d[1:]
+        data_lines.append(d)
+    if not data_lines:
+        return p_tok, c_tok, cac_tok, reas_tok
+    joined = "\n".join(data_lines).strip()
+    if len(data_lines) > 1 and joined.startswith("{"):
+        try:
+            _, u = _extract_usage_owner(json.loads(joined))
+            if isinstance(u, dict):
+                return _parse_usage_tokens(u, p_tok, c_tok, cac_tok, reas_tok)
+            return p_tok, c_tok, cac_tok, reas_tok
+        except Exception:
+            pass
+    for raw_ln in data_lines:
+        payload_s = raw_ln.strip()
+        if not payload_s.startswith("{"):
+            continue
+        try:
+            _, u = _extract_usage_owner(json.loads(payload_s))
+        except Exception:
+            continue
+        if isinstance(u, dict):
+            p_tok, c_tok, cac_tok, reas_tok = _parse_usage_tokens(u, p_tok, c_tok, cac_tok, reas_tok)
+    return p_tok, c_tok, cac_tok, reas_tok
+
+
 # ============================================================
 #  11. 自动补刀辅助（空回复 / 截断续写 + 接缝去重 + 让路保序）
 # ============================================================
@@ -4257,7 +4327,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     srv.record_recent({"t": time.strftime("%H:%M:%S"), "key": kid, "client_name": kname, "route": "local", "task": task_label, "prompt_tokens": p_tok, "completion_tokens": c_tok, "cached_tokens": cac_tok, "trimmed": guard_triggered, "ttft": f"{ttft_ms}ms" if ttft_ms is not None else "-", "tps": f"{tps:.1f}" if tps else "-", "ms": tot_ms, "status": status_str})
                 else:
                     ttft_ms = None
-                    p_tok = c_tok = cac_tok = 0
+                    p_tok = c_tok = cac_tok = reas_tok = 0
                     buf = b""
                     while not cancel_ev.is_set():
                         chunk = resp.read(4096)
@@ -4265,7 +4335,10 @@ class GatewayHandler(BaseHTTPRequestHandler):
                             break
                         if ttft_ms is None:
                             ttft_ms = int((time.time() - t_up) * 1000)
-                        buf += chunk
+                        if buf.endswith(b"\r") and chunk.startswith(b"\n"):
+                            buf = buf[:-1] + chunk.replace(b"\r\n", b"\n")
+                        else:
+                            buf += chunk.replace(b"\r\n", b"\n")
                         if proto == "anthropic" and b"message_start" in buf:
                             anth_started[0] = True
                         while b"\n\n" in buf:
@@ -4280,24 +4353,18 @@ class GatewayHandler(BaseHTTPRequestHandler):
                                     client_gone[0] = True
                                     cancel_ev.set()
                                     break
-                            for ln in evt.decode("utf-8", errors="ignore").splitlines():
-                                if ln.startswith("data:") and ln[5:].strip().startswith("{"):
-                                    try:
-                                        j = json.loads(ln[5:].strip())
-                                        u = j.get("usage") or ((j.get("message") or {}).get("usage"))
-                                        if isinstance(u, dict):
-                                            p_tok = int(u.get("prompt_tokens") or u.get("input_tokens") or p_tok)
-                                            c_tok = int(u.get("completion_tokens") or u.get("output_tokens") or c_tok)
-                                            ptd = u.get("prompt_tokens_details") or {}
-                                            cac_tok = int(ptd.get("cached_tokens") or u.get("cache_read_input_tokens") or cac_tok)
-                                    except Exception:
-                                        pass
+                            p_tok, c_tok, cac_tok, reas_tok = _update_usage_from_sse_event(evt, p_tok, c_tok, cac_tok, reas_tok)
                         if client_gone[0]:
                             break
                     if buf and not client_gone[0]:
+                        if buf.strip():
+                            out_buf = self._process_sse_event(buf, guard_triggered, guard_saved, has_tools, translated_from)
+                            p_tok, c_tok, cac_tok, reas_tok = _update_usage_from_sse_event(buf, p_tok, c_tok, cac_tok, reas_tok)
+                        else:
+                            out_buf = buf
                         with wfile_lock:
                             try:
-                                self.wfile.write(buf)
+                                self.wfile.write(out_buf)
                                 self.wfile.flush()
                             except Exception:
                                 pass
@@ -4364,18 +4431,16 @@ class GatewayHandler(BaseHTTPRequestHandler):
                         cleaned, changed = strip_fake_tool_xml(m0["content"])
                         if changed:
                             m0["content"] = cleaned
-                if isinstance(data, dict) and isinstance(data.get("usage"), dict):
-                    u = data["usage"]
-                    p_tok = int(u.get("prompt_tokens") or u.get("input_tokens") or 0)
-                    c_tok = int(u.get("completion_tokens") or u.get("output_tokens") or 0)
-                    cac_tok = int((u.get("prompt_tokens_details") or {}).get("cached_tokens") or u.get("cache_read_input_tokens") or 0)
+                usage_owner, u = _extract_usage_owner(data)
+                if isinstance(u, dict):
+                    p_tok, c_tok, cac_tok, _reas_tok = _parse_usage_tokens(u)
                     srv.ctx_guard.calibrate(est_tok, p_tok)
                     srv.prefix_diag.check_cache_cliff(upstream_sid, p_tok, cac_tok, fp_info)
                     bill_p = p_tok + cont_prompt
                     bill_c = min(bill_p, cac_tok + cont_prompt)
                     bill_info = srv.billing.record(kid, kname, bill_p, c_tok, cached_tok=bill_c, images=1 if has_img else 0, bucket_key=bill_bucket, origin_ip_tag=origin_ip_tag)
                     _inject_usage_cost(u, bill_info)
-                    data["usage"] = adjust_usage_for_client(u, guard_triggered, guard_saved)
+                    usage_owner["usage"] = adjust_usage_for_client(u, guard_triggered, guard_saved)
                     tot_ms = int((time.time() - t0) * 1000)
                     srv.record_recent({"t": time.strftime("%H:%M:%S"), "key": kid, "client_name": kname, "route": "local", "task": task_label, "prompt_tokens": p_tok, "completion_tokens": c_tok, "cached_tokens": cac_tok, "trimmed": guard_triggered, "ttft": "-", "tps": "-", "ms": tot_ms, "status": f"OK(cont={cont_rounds})" if cont_rounds else "OK"})
                 if translated_from == "anthropic":
