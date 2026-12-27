@@ -6,7 +6,13 @@
     "hermes_tools_zh": false,
     "personal_memory": false
   },
-  "gateway": {},
+  "gateway": {
+    "loop_breaker": {
+      "loop_warn": 3,
+      "loop_block": 0,
+      "text_loop_block": null
+    }
+  },
   "engine": {},
   "cluster": {}
 }

@@ -59,6 +59,7 @@ DEFAULT_NODE_CONFIG = {
         "aliases": ["default", "auto", "local", "strata"],
     },
     "engine": {
+        "mode": "strata",
         "exe": "",
         "cwd": "",
         "lib_dirs": [],
@@ -66,6 +67,12 @@ DEFAULT_NODE_CONFIG = {
         "tokenizer": "",
         "log": "logs/8083_engine_cpp.log",
         "args": [],
+        "runtime_config_path": "",
+        "config_payload": {},
+        "cmd": [],
+        "env": {},
+        "ready_paths": ["/health", "/v1/models"],
+        "ready_timeout_s": 120,
         "vision": {
             "enabled": False,
             "exe": "",
@@ -82,6 +89,7 @@ DEFAULT_NODE_CONFIG = {
     "gateway": {
         "protocol_translate": {"anthropic": False, "responses": False},
         "continuation": {"enabled": True, "max_rounds": 2},
+        "loop_breaker": {"loop_warn": 3, "loop_block": 0, "text_loop_block": None},
         "pruning": {
             "redline_ratio": 0.85,
             "target_ratio": 0.72,
@@ -118,6 +126,8 @@ DEFAULT_NODE_CONFIG = {
         "hermes_tools_zh": False,
         "personal_memory": False,
     },
+    "engine_profiles": [],
+    "sidecars": [],
 }
 
 
@@ -225,6 +235,37 @@ def resolve_protocol_translate(gateway_cfg):
         }
     flag = bool(pt)
     return {"anthropic": flag, "responses": flag}
+
+
+def resolve_loop_breaker_config(gateway_cfg, env=None):
+    """读取熔断阈值，优先级：环境变量 > node.patch.json/node.local.json > 默认值。"""
+    environ = os.environ if env is None else env
+    lb = (gateway_cfg or {}).get("loop_breaker") or {}
+
+    def _int_or(val, default):
+        try:
+            return max(0, int(val))
+        except (TypeError, ValueError):
+            return default
+
+    loop_warn = _int_or(lb.get("loop_warn", 3), 3)
+    if str(environ.get("STRATA_LOOP_WARN") or "").strip():
+        loop_warn = _int_or(environ.get("STRATA_LOOP_WARN"), loop_warn)
+
+    loop_block = _int_or(lb.get("loop_block", 0), 0)
+    if str(environ.get("STRATA_LOOP_BLOCK") or "").strip():
+        loop_block = _int_or(environ.get("STRATA_LOOP_BLOCK"), loop_block)
+
+    raw_tb = lb.get("text_loop_block")
+    text_loop_block = loop_block if raw_tb is None else _int_or(raw_tb, loop_block)
+    if str(environ.get("STRATA_TEXT_LOOP_BLOCK") or "").strip():
+        text_loop_block = _int_or(environ.get("STRATA_TEXT_LOOP_BLOCK"), text_loop_block)
+
+    return {
+        "loop_warn": loop_warn,
+        "loop_block": loop_block,
+        "text_loop_block": text_loop_block,
+    }
 
 
 def load_node_config(base_dir=BASE_DIR, local_override=None, patch_override=None):

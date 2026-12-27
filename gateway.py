@@ -2460,6 +2460,10 @@ class StrataGatewayServer(ExclusiveThreadingHTTPServer):
         self.backend_api_key = str(net.get("backend_api_key", ""))
         self.proto_translate = cm.resolve_protocol_translate(gw)
         self.cont_enabled, self.cont_max_rounds = _resolve_cont_config(gw)
+        lb_cfg = cm.resolve_loop_breaker_config(gw)
+        self.loop_warn = lb_cfg["loop_warn"]
+        self.loop_block = lb_cfg["loop_block"]
+        self.text_loop_block = lb_cfg["text_loop_block"]
         self.default_max_tokens = int((profile or {}).get("default_max_tokens") or 24576)
         self.pruning_cfg = gw.get("pruning") or {}
         self.heartbeat_s = _env_pos_float("STRATA_SSE_HEARTBEAT_S", net.get("sse_heartbeat_s", 5.0))
@@ -2959,25 +2963,37 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     srv.runtime_stats["loop_hard"] += 1
                 self._send_error_json(409, f"死循环断路器硬熔断: {hwhy}")
                 return
-            loop_block = int(os.environ.get("STRATA_LOOP_BLOCK", "0"))
             _sig, exact_n = detect_tool_loop(msgs)
             _nm, name_n = detect_tool_name_loop(msgs)
             txt_n, _snip, _var = detect_assistant_text_loop(msgs)
-            if exact_n >= 3 or name_n >= 8 or txt_n >= 3:
+            loop_warn = srv.loop_warn
+            loop_block = srv.loop_block
+            text_loop_block = srv.text_loop_block
+            if (loop_warn > 0 and (exact_n >= loop_warn or txt_n >= loop_warn)) or name_n >= 8:
                 with srv.runtime_lock:
                     srv.runtime_stats["loop_soft"] += 1
                 LOG.write_line("gateway", f"[LOOP] sid={upstream_sid} exact={exact_n} name={name_n} text_rep={txt_n}")
-                if loop_block > 0 and (exact_n >= loop_block or txt_n >= max(4, loop_block - 1)):
+                hit_exact = loop_block > 0 and exact_n >= loop_block
+                hit_text = text_loop_block > 0 and txt_n >= text_loop_block
+                if hit_exact or hit_text:
                     with srv.runtime_lock:
                         srv.runtime_stats["loop_hard"] += 1
                     self._send_error_json(409, f"检测到重复循环 (exact={exact_n}, text_rep={txt_n})")
                     return
         elif proto == "responses":
             rg = detect_responses_loop_guards(body.get("input"))
-            if rg["exact"][1] >= 3 or rg["error"][1] >= 3 or rg["text"][0] >= 3:
+            loop_warn = srv.loop_warn
+            loop_block = srv.loop_block
+            text_loop_block = srv.text_loop_block
+            if loop_warn > 0 and (rg["exact"][1] >= loop_warn or rg["error"][1] >= loop_warn or rg["text"][0] >= loop_warn):
                 with srv.runtime_lock:
                     srv.runtime_stats["loop_soft"] += 1
                 LOG.write_line("gateway", f"[LOOP-RESP] sid={upstream_sid} {rg}")
+                if (loop_block > 0 and rg["exact"][1] >= loop_block) or (text_loop_block > 0 and rg["text"][0] >= text_loop_block):
+                    with srv.runtime_lock:
+                        srv.runtime_stats["loop_hard"] += 1
+                    self._send_error_json(409, f"检测到 Responses 重复循环 ({rg})")
+                    return
 
         # 自适应难度分级 + 思考/输出解耦
         task_label, adapt_meta = srv.difficulty.apply(

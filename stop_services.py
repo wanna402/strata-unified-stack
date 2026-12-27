@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""安全停止 Strata 统一网关与推理引擎（端口读取自三层配置）"""
+"""安全停止统一网关、推理引擎与所有启用中的 sidecars 侧挂服务（端口读取自三层配置）。"""
 import os
 import subprocess
 import sys
@@ -16,14 +16,31 @@ if sys.platform == "win32":
         pass
 
 
-def _configured_ports():
-    try:
-        import cluster_mesh as cm
-        cfg, _, _ = cm.load_node_config(BASE_DIR)
-        net = cfg.get("network") or {}
-        return int(net.get("listen_port", 8081)), int(net.get("backend_port", 8083))
-    except Exception:
-        return 8081, 8083
+def get_stop_targets(node_cfg=None):
+    """返回需要停止的端口目标：{listen_port, backend_port, sidecar_ports: [(name, port), ...]}。"""
+    cfg = node_cfg
+    if cfg is None:
+        try:
+            import cluster_mesh as cm
+            cfg, _, _ = cm.load_node_config(BASE_DIR)
+        except Exception:
+            cfg = {}
+    net = cfg.get("network") or {}
+    sc_ports = []
+    for raw in cfg.get("sidecars") or []:
+        if not isinstance(raw, dict) or not raw.get("enabled", False):
+            continue
+        try:
+            p = int(raw.get("port") or 0)
+        except (TypeError, ValueError):
+            p = 0
+        if p > 0:
+            sc_ports.append((str(raw.get("name") or f"sidecar-{p}"), p))
+    return {
+        "listen_port": int(net.get("listen_port", 8081)),
+        "backend_port": int(net.get("backend_port", 8083)),
+        "sidecar_ports": sc_ports,
+    }
 
 
 def kill_port(port):
@@ -48,13 +65,19 @@ def kill_strata_exes():
 
 
 def stop_all():
-    gw_port, eng_port = _configured_ports()
-    print(f"[STOP] 正在安全停止统一网关 ({gw_port}) 与推理引擎 ({eng_port})...", flush=True)
+    targets = get_stop_targets()
+    gw_port = targets["listen_port"]
+    eng_port = targets["backend_port"]
+    sc_ports = targets["sidecar_ports"]
+    print(f"[STOP] 正在安全停止统一网关 ({gw_port})、推理引擎 ({eng_port}) 与 {len(sc_ports)} 个侧挂服务...", flush=True)
     kill_port(gw_port)
+    for name, sp in sc_ports:
+        print(f"[STOP] 正在停止侧挂服务 {name} (:{sp})...", flush=True)
+        kill_port(sp)
     kill_port(eng_port)
     kill_strata_exes()
     time.sleep(0.5)
-    print("[STOP] 所有 Strata 服务已停止。", flush=True)
+    print("[STOP] 所有服务已停止。", flush=True)
 
 
 if __name__ == "__main__":

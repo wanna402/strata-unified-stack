@@ -22,6 +22,7 @@
     "aliases": ["default", "auto", "local"]
   },
   "engine": {
+    "mode": "strata",
     "exe": "./engine/strata",
     "cwd": "./engine",
     "lib_dirs": [],
@@ -29,6 +30,12 @@
     "tokenizer": "",
     "log": "./logs/8083_engine.log",
     "args": ["--max-context", "131072"],
+    "runtime_config_path": "",
+    "config_payload": {},
+    "cmd": [],
+    "env": {},
+    "ready_paths": ["/health", "/v1/models"],
+    "ready_timeout_s": 120,
     "vision": {
       "enabled": false,
       "exe": "",
@@ -54,6 +61,11 @@
     "continuation": {
       "enabled": true,
       "max_rounds": 2
+    },
+    "loop_breaker": {
+      "loop_warn": 3,
+      "loop_block": 0,
+      "text_loop_block": null
     },
     "pruning": {
       "redline_ratio": 0.85,
@@ -105,5 +117,37 @@
     "hermes_sys_zh_map": false,
     "hermes_tools_zh": false,
     "personal_memory": false
-  }
+  },
+  "engine_profiles": [],
+  "_engine_profiles_example": [
+    {
+      "id": "model-a",
+      "name": "Example-Model-A",
+      "local_model_id": "node-primary-model-a",
+      "max_context": 262144,
+      "engine": {
+        "mode": "command",
+        "runtime_config_path": "./runtime/engine_runtime.json",
+        "config_payload": {"max_context": 262144},
+        "cmd": ["python", "./my_engine.py", "--config", "{config_path}", "--port", "{port}"],
+        "cwd": ".",
+        "env": {},
+        "ready_paths": ["/health", "/v1/models"],
+        "ready_timeout_s": 120
+      }
+    }
+  ],
+  "sidecars": [],
+  "_sidecars_example": [
+    {
+      "name": "mcp-tools",
+      "enabled": false,
+      "port": 8087,
+      "health_url": "http://127.0.0.1:8087/health",
+      "cmd": ["python", "./tools_server.py", "--port", "8087"],
+      "cwd": ".",
+      "env": {},
+      "wait_ready_s": 15
+    }
+  ]
 }
