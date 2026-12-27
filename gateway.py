@@ -2055,6 +2055,132 @@ def apply_responses_sampling(body):
         body["presence_penalty"] = 0.3
 
 
+_ADDITIONAL_TOOLS_META_KEYS = frozenset({"type", "role", "id", "name", "tools", "additional_tools"})
+_ADDITIONAL_TOOLS_PAYLOAD_KEYS = frozenset({"content", "text", "parts", "output", "input", "arguments"})
+
+
+def _is_pure_additional_tools_item(item):
+    """判定 additional_tools 条目是否仅承载工具声明与元信息（无实际消息载荷）。"""
+    for k, v in item.items():
+        if k in _ADDITIONAL_TOOLS_META_KEYS:
+            continue
+        if k in _ADDITIONAL_TOOLS_PAYLOAD_KEYS and v in (None, "", []):
+            continue
+        return False
+    return True
+
+
+def _append_unique_ns_members(target_ns, members, member_seen):
+    if not members:
+        return
+    t_list = target_ns.get("tools")
+    if not isinstance(t_list, list):
+        t_list = []
+        target_ns["tools"] = t_list
+    for m in members:
+        if not isinstance(m, dict):
+            continue
+        mk = (m.get("type"), m.get("name"))
+        if mk in member_seen:
+            continue
+        member_seen.add(mk)
+        t_list.append(copy.deepcopy(m))
+
+
+def hoist_responses_additional_tools(body):
+    """将 /v1/responses input 中的 additional_tools 幂等抬升到顶层 body['tools']。"""
+    if not isinstance(body, dict):
+        return False
+    inp = body.get("input")
+    if not isinstance(inp, list) or not inp:
+        return False
+    if not any(isinstance(it, dict) and it.get("type") == "additional_tools" for it in inp):
+        return False
+
+    tools = None
+    ns_map = {}
+    seen = set()
+
+    def _init_tools_index():
+        nonlocal tools
+        cur = body.get("tools")
+        tools = cur if isinstance(cur, list) else []
+        body["tools"] = tools
+        for t in tools:
+            if not isinstance(t, dict):
+                continue
+            t_type = t.get("type")
+            t_name = t.get("name")
+            if t_type == "namespace" and isinstance(t_name, str) and t_name:
+                if t_name in ns_map:
+                    continue
+                m_seen = set()
+                if isinstance(t.get("tools"), list):
+                    for m in t["tools"]:
+                        if isinstance(m, dict):
+                            m_seen.add((m.get("type"), m.get("name")))
+                ns_map[t_name] = (t, m_seen)
+            else:
+                seen.add((t_type, t.get("namespace") or None, t_name))
+
+    new_inp = []
+    changed = False
+    for item in inp:
+        if not (isinstance(item, dict) and item.get("type") == "additional_tools"):
+            new_inp.append(item)
+            continue
+        extracted = []
+        for field in ("tools", "additional_tools"):
+            val = item.get(field)
+            if isinstance(val, list):
+                extracted.extend(t for t in val if isinstance(t, dict))
+        if not extracted:
+            new_inp.append(item)
+            continue
+        if tools is None:
+            _init_tools_index()
+        changed = True
+        for cand in extracted:
+            c_type = cand.get("type")
+            c_name = cand.get("name")
+            if c_type == "namespace" and isinstance(c_name, str) and c_name:
+                if c_name in ns_map:
+                    target_ns, m_seen = ns_map[c_name]
+                    members = cand.get("tools") if isinstance(cand.get("tools"), list) else []
+                    _append_unique_ns_members(target_ns, members, m_seen)
+                else:
+                    new_ns = copy.deepcopy(cand)
+                    raw_members = new_ns.get("tools") if isinstance(new_ns.get("tools"), list) else None
+                    m_seen = set()
+                    if raw_members is not None:
+                        dedup_members = []
+                        for m in raw_members:
+                            if not isinstance(m, dict):
+                                dedup_members.append(m)
+                                continue
+                            mk = (m.get("type"), m.get("name"))
+                            if mk in m_seen:
+                                continue
+                            m_seen.add(mk)
+                            dedup_members.append(m)
+                        new_ns["tools"] = dedup_members
+                    tools.append(new_ns)
+                    ns_map[c_name] = (new_ns, m_seen)
+            else:
+                key = (c_type, cand.get("namespace") or None, c_name)
+                if key in seen:
+                    continue
+                seen.add(key)
+                tools.append(copy.deepcopy(cand))
+        if not _is_pure_additional_tools_item(item):
+            new_inp.append(item)
+
+    if not changed:
+        return False
+    body["input"] = new_inp
+    return True
+
+
 def _has_custom_functions_exec(tools_obj, inherited_ns=""):
     if not isinstance(tools_obj, list):
         return False
@@ -3810,6 +3936,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
         is_stream = bool(body.get("stream", False))
 
         # 插件按需处理（缺失静默跳过；原地修改函数返回 bool/统计 dict，不可覆盖 body）
+        if proto == "responses":
+            hoist_responses_additional_tools(body)
         if proto == "responses" and srv.plugins.zcode_translate_responses:
             try:
                 srv.plugins.zcode_translate_responses(body)
