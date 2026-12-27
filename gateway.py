@@ -35,7 +35,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
@@ -270,12 +270,42 @@ def _detect_local_lan_ip(cfg_lan_ip=""):
     return ""
 
 
+def _hdr_encode(value, safe="-_.~"):
+    """出站请求头统一百分号编码：HTTP 头只能按 latin-1 传输，中文节点名/前端名由此不再触发编码异常。"""
+    return quote(str(value or ""), safe=safe)
+
+
+def _hdr_decode(value):
+    """入站来源头解码，还原发送端编码前的原始名称，避免 %20%E... 噪音进入展示名与账本。"""
+    return unquote(str(value or "").strip())
+
+
+def _assert_latin1_headers(headers):
+    """出站前自检：请求头只能按 latin-1 传输，发现未编码值直接点名，避免被兜底逻辑误报成对端不可达。"""
+    bad = []
+    for name, val in headers.items():
+        try:
+            str(val).encode("latin-1")
+        except (UnicodeEncodeError, UnicodeDecodeError):
+            bad.append(str(name))
+    if bad:
+        raise ValueError(f"出站请求头含未编码的非 ASCII 字符: {', '.join(sorted(bad))}")
+
+
 def resolve_client_identity(raw_ip, base_name, origin_ip_hdr="", origin_client_hdr="",
-                            local_ip="", local_ip_tag="local", is_mesh_verified=False):
-    """统一解析客户端来源 IP 末段与展示名 <ip_tag>-<tool_name>（防重复前缀与无效/TUN IP）。"""
+                            local_ip="", local_ip_tag="local", is_mesh_verified=False,
+                            origin_key_hdr="", origin_node_hdr="", transit_key="", key_display_name=None):
+    """统一解析客户端来源 IP 末段与展示名 <ip_tag>-<tool_name>（防重复前缀与无效/TUN IP）。
+
+    跨机来源头仅在集群验签通过后采信。展示名依次取：来源客户端名、来源 Key 在本机的规范名、
+    来源 Key 特征码；三者皆空才回退到传输 Key 的名称。bill_key 是账本与队列的归属键，
+    同样优先归属到来源前端，避免各前端跨机后被混进同一个传输 Key 的桶里。
+    """
     o_ip = str(origin_ip_hdr or "").strip() if is_mesh_verified else ""
-    o_cli = str(origin_client_hdr or "").strip() if is_mesh_verified else ""
-    via_mesh = bool(is_mesh_verified and (o_ip or o_cli))
+    o_cli = _hdr_decode(origin_client_hdr) if is_mesh_verified else ""
+    o_key = _hdr_decode(origin_key_hdr) if is_mesh_verified else ""
+    o_node = _hdr_decode(origin_node_hdr) if is_mesh_verified else ""
+    via_mesh = bool(is_mesh_verified and (o_ip or o_cli or o_key))
     o_addr = _parse_valid_lan_ipv4(o_ip)
     r_addr = _parse_valid_lan_ipv4(raw_ip)
     l_addr = _parse_valid_lan_ipv4(local_ip)
@@ -288,7 +318,20 @@ def resolve_client_identity(raw_ip, base_name, origin_ip_hdr="", origin_client_h
     else:
         eff_ip = ""
     origin_ip_tag = _extract_ip_tag(eff_ip, fallback_tag=local_ip_tag)
-    tool_name = (o_cli or str(base_name or "client")).strip() or "client"
+    transit_name = str(base_name or "client").strip() or "client"
+    transit_kid = str(transit_key or "").strip()
+    tool_name = o_cli
+    if not tool_name and o_key:
+        local_name = ""
+        if key_display_name:
+            try:
+                local_name = str(key_display_name(o_key) or "").strip()
+            except Exception:
+                local_name = ""
+        tool_name = local_name or o_key
+    if not tool_name:
+        tool_name = transit_name
+    bill_key = o_key or o_cli or transit_kid or transit_name
     prefix = f"{origin_ip_tag}-"
     client_label = tool_name if tool_name.startswith(prefix) else f"{prefix}{tool_name}"
     return {
@@ -297,6 +340,8 @@ def resolve_client_identity(raw_ip, base_name, origin_ip_hdr="", origin_client_h
         "origin_ip": eff_ip,
         "origin_ip_tag": origin_ip_tag,
         "via_mesh": via_mesh,
+        "origin_node": o_node,
+        "bill_key": bill_key,
     }
 
 
@@ -3634,6 +3679,10 @@ class GatewayHandler(BaseHTTPRequestHandler):
             local_ip=srv.local_lan_ip,
             local_ip_tag=srv.local_ip_tag,
             is_mesh_verified=is_mesh_verified,
+            origin_key_hdr=self.headers.get("X-Strata-Origin-Key", ""),
+            origin_node_hdr=self.headers.get("X-Strata-Origin-Node", ""),
+            transit_key=kid,
+            key_display_name=lambda k: (srv.key_manager.get_entry(k) or {}).get("name"),
         )
         return kid, ident
 
@@ -3865,7 +3914,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
         return self.rfile.read(clen) if clen > 0 else b""
 
     def _proxy_to_peer(self, peer, raw_body, key_name, rewrite_model="", mode="explicit",
-                       origin_ip="", origin_client=""):
+                       origin_ip="", origin_client="", origin_key=""):
         srv = self.server
         if rewrite_model and raw_body:
             try:
@@ -3877,15 +3926,17 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 pass
         u = urlparse(peer["url"])
         host, port = u.hostname, u.port or (443 if u.scheme == "https" else 80)
+        # 来源头透传真实前端：来源 IP（回环已映射为本机 lan_ip）、规范前端名（不带 IP 前缀）与原始 Key 特征码。
+        # 节点间鉴权仍用 peer["api_key"]，对端即使没配这把局部 Key 也不会 401；四个头统一编码才能上路。
         eff_origin_ip = str(origin_ip or srv.local_lan_ip or "127.0.0.1")
-        eff_origin_cli = str(origin_client or key_name)
         headers = {
             "Content-Type": self.headers.get("Content-Type", "application/json"),
             "Content-Length": str(len(raw_body)),
             "X-Strata-Hop": "1",
-            "X-Strata-Origin-Node": srv.node_cfg.get("display_name") or srv.node_cfg.get("node_id"),
+            "X-Strata-Origin-Node": _hdr_encode(srv.node_cfg.get("display_name") or srv.node_cfg.get("node_id")),
             "X-Strata-Origin-IP": eff_origin_ip,
-            "X-Strata-Origin-Client": eff_origin_cli,
+            "X-Strata-Origin-Client": _hdr_encode(origin_client or key_name),
+            "X-Strata-Origin-Key": _hdr_encode(origin_key),
         }
         headers.update(srv.mesh.build_outbound_headers(peer))
         if peer.get("api_key"):
@@ -3895,6 +3946,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 headers[sh] = self.headers[sh]
         conn = resp = None
         try:
+            _assert_latin1_headers(headers)
             srv.mesh.mark_dispatched(peer["node_id"])
             conn = (http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection)(host, port, timeout=600)
             conn.request("POST", self.path, body=raw_body, headers=headers)
@@ -3923,6 +3975,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     break
         except Exception as e:
             srv.mesh.record_peer_result(peer["node_id"], False, str(e))
+            LOG.write_line("gateway", f"[PEER-FAIL] mode={mode} {key_name} -> {peer['node_id']} {self.path} err={e!r}")
             if not getattr(self.wfile, "closed", False):
                 try:
                     self._send_error_json(502, f"Peer {peer['node_id']} ({peer['url']}) 不可达: {e}")
@@ -3979,7 +4032,9 @@ class GatewayHandler(BaseHTTPRequestHandler):
         kname = ident["client_label"]
         origin_ip_tag = ident["origin_ip_tag"]
         via_mesh = ident["via_mesh"]
-        bill_bucket = f"{origin_ip_tag}:{kid}"
+        # 跨机请求把账本与流水归属到来源前端，不再混进节点传输 Key 的桶
+        bill_key = ident.get("bill_key") or kid
+        bill_bucket = f"{origin_ip_tag}:{bill_key}"
         # 兼容 /v1/v1/* 错误前缀
         if path.startswith("/v1/v1/"):
             path = path[3:]
@@ -4059,6 +4114,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 peer, raw_body, kname,
                 rewrite_model=route.get("rewrite_model", ""), mode=route["mode"],
                 origin_ip=ident["origin_ip"], origin_client=ident["base_name"],
+                origin_key=kid,
             )
             return
 
@@ -4317,14 +4373,14 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     srv.prefix_diag.check_cache_cliff(upstream_sid, p_tok, cac_tok, fp_info)
                     bill_p = p_tok + cont_prompt
                     bill_c = min(bill_p, cac_tok + cont_prompt)
-                    srv.billing.record(kid, kname, bill_p, c_tok, cached_tok=bill_c, images=1 if has_img else 0, bucket_key=bill_bucket, origin_ip_tag=origin_ip_tag)
+                    srv.billing.record(bill_key, kname, bill_p, c_tok, cached_tok=bill_c, images=1 if has_img else 0, bucket_key=bill_bucket, origin_ip_tag=origin_ip_tag)
                     # Decode 速度只统计纯净主流式阶段，绝不被补刀耗时污染
                     dec_s = max(0.05, t_stream_end - (t_up + ((ttft_ms or 0) / 1000.0)))
                     tps = round(main_compl_t / dec_s, 1) if main_compl_t >= 8 else 0.0
                     if tps > 0:
                         srv.speed.record(decode_tps=tps, decode_tok=main_compl_t, decode_sec=dec_s)
                     status_str = f"OK(cont={cont_rounds})" if cont_rounds else ("ABORT" if st_res["aborted"] else "OK")
-                    srv.record_recent({"t": time.strftime("%H:%M:%S"), "key": kid, "client_name": kname, "route": "local", "task": task_label, "prompt_tokens": p_tok, "completion_tokens": c_tok, "cached_tokens": cac_tok, "trimmed": guard_triggered, "ttft": f"{ttft_ms}ms" if ttft_ms is not None else "-", "tps": f"{tps:.1f}" if tps else "-", "ms": tot_ms, "status": status_str})
+                    srv.record_recent({"t": time.strftime("%H:%M:%S"), "key": bill_key, "client_name": kname, "route": "local", "task": task_label, "prompt_tokens": p_tok, "completion_tokens": c_tok, "cached_tokens": cac_tok, "trimmed": guard_triggered, "ttft": f"{ttft_ms}ms" if ttft_ms is not None else "-", "tps": f"{tps:.1f}" if tps else "-", "ms": tot_ms, "status": status_str})
                 else:
                     ttft_ms = None
                     p_tok = c_tok = cac_tok = reas_tok = 0
@@ -4371,12 +4427,12 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     tot_ms = int((time.time() - t0) * 1000)
                     srv.ctx_guard.calibrate(est_tok, p_tok)
                     srv.prefix_diag.check_cache_cliff(upstream_sid, p_tok, cac_tok, fp_info)
-                    srv.billing.record(kid, kname, p_tok, c_tok, cached_tok=cac_tok, images=1 if has_img else 0, bucket_key=bill_bucket, origin_ip_tag=origin_ip_tag)
+                    srv.billing.record(bill_key, kname, p_tok, c_tok, cached_tok=cac_tok, images=1 if has_img else 0, bucket_key=bill_bucket, origin_ip_tag=origin_ip_tag)
                     dec_s = max(0.05, (time.time() - t_up) - ((ttft_ms or 0) / 1000.0))
                     tps = round(c_tok / dec_s, 1) if c_tok >= 8 else 0.0
                     if tps > 0:
                         srv.speed.record(decode_tps=tps, decode_tok=c_tok, decode_sec=dec_s)
-                    srv.record_recent({"t": time.strftime("%H:%M:%S"), "key": kid, "client_name": kname, "route": "local", "task": task_label, "prompt_tokens": p_tok, "completion_tokens": c_tok, "cached_tokens": cac_tok, "trimmed": guard_triggered, "ttft": f"{ttft_ms}ms" if ttft_ms is not None else "-", "tps": f"{tps:.1f}" if tps else "-", "ms": tot_ms, "status": "OK"})
+                    srv.record_recent({"t": time.strftime("%H:%M:%S"), "key": bill_key, "client_name": kname, "route": "local", "task": task_label, "prompt_tokens": p_tok, "completion_tokens": c_tok, "cached_tokens": cac_tok, "trimmed": guard_triggered, "ttft": f"{ttft_ms}ms" if ttft_ms is not None else "-", "tps": f"{tps:.1f}" if tps else "-", "ms": tot_ms, "status": "OK"})
             else:
                 raw_resp = resp.read()
                 data = json.loads(raw_resp.decode("utf-8", errors="replace"))
@@ -4438,11 +4494,11 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     srv.prefix_diag.check_cache_cliff(upstream_sid, p_tok, cac_tok, fp_info)
                     bill_p = p_tok + cont_prompt
                     bill_c = min(bill_p, cac_tok + cont_prompt)
-                    bill_info = srv.billing.record(kid, kname, bill_p, c_tok, cached_tok=bill_c, images=1 if has_img else 0, bucket_key=bill_bucket, origin_ip_tag=origin_ip_tag)
+                    bill_info = srv.billing.record(bill_key, kname, bill_p, c_tok, cached_tok=bill_c, images=1 if has_img else 0, bucket_key=bill_bucket, origin_ip_tag=origin_ip_tag)
                     _inject_usage_cost(u, bill_info)
                     usage_owner["usage"] = adjust_usage_for_client(u, guard_triggered, guard_saved)
                     tot_ms = int((time.time() - t0) * 1000)
-                    srv.record_recent({"t": time.strftime("%H:%M:%S"), "key": kid, "client_name": kname, "route": "local", "task": task_label, "prompt_tokens": p_tok, "completion_tokens": c_tok, "cached_tokens": cac_tok, "trimmed": guard_triggered, "ttft": "-", "tps": "-", "ms": tot_ms, "status": f"OK(cont={cont_rounds})" if cont_rounds else "OK"})
+                    srv.record_recent({"t": time.strftime("%H:%M:%S"), "key": bill_key, "client_name": kname, "route": "local", "task": task_label, "prompt_tokens": p_tok, "completion_tokens": c_tok, "cached_tokens": cac_tok, "trimmed": guard_triggered, "ttft": "-", "tps": "-", "ms": tot_ms, "status": f"OK(cont={cont_rounds})" if cont_rounds else "OK"})
                 if translated_from == "anthropic":
                     data = translate_openai_to_anthropic(data, req_model or active_model)
                 elif translated_from == "responses":
