@@ -18,6 +18,7 @@ import datetime
 import difflib
 import hashlib
 import http.client
+import ipaddress
 import json
 import os
 import re
@@ -130,54 +131,111 @@ def _is_local_ip(ip):
     return s in LOCAL_HOSTS or s.startswith("127.")
 
 
-def _extract_ip_tag(raw_ip, fallback_tag="local"):
-    """从 IPv4（或 IPv4-mapped IPv6）提取最后一段；回环/无效则回退 fallback_tag。"""
+_TUN_IPV4_NET = ipaddress.ip_network("198.18.0.0/15")
+_PRIV_IPV4_NETS = (
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+)
+
+
+def _parse_valid_lan_ipv4(raw_ip):
+    """解析并校验有效 IPv4（先解包 ::ffff:），拒绝未指定/回环/链路本地/TUN 网段。"""
     s = str(raw_ip or "").strip()
-    if not s or _is_local_ip(s):
-        return fallback_tag or "local"
-    if s.lower().startswith("::ffff:"):
-        s = s[7:]
-    m = re.fullmatch(r"(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})", s)
-    if m:
-        return m.group(4)
-    return fallback_tag or "local"
+    if not s:
+        return None
+    try:
+        addr = ipaddress.ip_address(s)
+    except ValueError:
+        return None
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    if not isinstance(addr, ipaddress.IPv4Address):
+        return None
+    if (
+        addr.is_unspecified
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_reserved
+        or addr in _TUN_IPV4_NET
+    ):
+        return None
+    return addr
+
+
+def _ipv4_lan_rank(addr):
+    for i, net in enumerate(_PRIV_IPV4_NETS):
+        if addr in net:
+            return i
+    return len(_PRIV_IPV4_NETS)
+
+
+def _extract_ip_tag(raw_ip, fallback_tag="local"):
+    """从有效 IPv4（含 ::ffff: 映射）提取最后一段；无效/回环/链路本地/TUN 则回退 fallback_tag。"""
+    addr = _parse_valid_lan_ipv4(raw_ip)
+    if addr is not None:
+        return str(addr).rsplit(".", 1)[1]
+    fb = str(fallback_tag or "").strip()
+    if not fb or fb == "0" or ":" in fb or ("." in fb and _parse_valid_lan_ipv4(fb) is None):
+        return "local"
+    return fb
 
 
 def _detect_local_lan_ip(cfg_lan_ip=""):
-    """探测本机首选局域网 IPv4（优先读配置 network.lan_ip），失败返回空串。"""
-    cand = str(cfg_lan_ip or "").strip()
-    if cand and not _is_local_ip(cand):
-        return cand
+    """探测本机首选局域网 IPv4（优先 config network.lan_ip），避开未指定/回环/链路本地/TUN 网段。"""
+    cand_addr = _parse_valid_lan_ipv4(cfg_lan_ip)
+    if cand_addr is not None:
+        return str(cand_addr)
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.setblocking(False)
+        s.settimeout(0.2)
         try:
             s.connect(("8.8.8.8", 80))
-            ip = s.getsockname()[0]
-            if ip and not _is_local_ip(ip):
-                return ip
+            ip_addr = _parse_valid_lan_ipv4(s.getsockname()[0])
+            if ip_addr is not None:
+                return str(ip_addr)
         finally:
             s.close()
     except Exception:
         pass
+    cands = []
     try:
-        ip = socket.gethostbyname(socket.gethostname())
-        if ip and not _is_local_ip(ip):
-            return ip
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            a = _parse_valid_lan_ipv4(info[4][0])
+            if a is not None and a not in cands:
+                cands.append(a)
     except Exception:
         pass
+    try:
+        a = _parse_valid_lan_ipv4(socket.gethostbyname(socket.gethostname()))
+        if a is not None and a not in cands:
+            cands.append(a)
+    except Exception:
+        pass
+    if cands:
+        cands.sort(key=_ipv4_lan_rank)
+        return str(cands[0])
     return ""
 
 
 def resolve_client_identity(raw_ip, base_name, origin_ip_hdr="", origin_client_hdr="",
                             local_ip="", local_ip_tag="local", is_mesh_verified=False):
-    """统一解析客户端来源 IP 末段与展示名 <ip_tag>-<tool_name>（防重复前缀）。"""
+    """统一解析客户端来源 IP 末段与展示名 <ip_tag>-<tool_name>（防重复前缀与无效/TUN IP）。"""
     o_ip = str(origin_ip_hdr or "").strip() if is_mesh_verified else ""
     o_cli = str(origin_client_hdr or "").strip() if is_mesh_verified else ""
     via_mesh = bool(is_mesh_verified and (o_ip or o_cli))
-    eff_ip = o_ip or str(raw_ip or "").strip()
-    if not eff_ip or _is_local_ip(eff_ip):
-        eff_ip = local_ip or eff_ip
+    o_addr = _parse_valid_lan_ipv4(o_ip)
+    r_addr = _parse_valid_lan_ipv4(raw_ip)
+    l_addr = _parse_valid_lan_ipv4(local_ip)
+    if o_addr is not None:
+        eff_ip = str(o_addr)
+    elif r_addr is not None:
+        eff_ip = str(r_addr)
+    elif l_addr is not None:
+        eff_ip = str(l_addr)
+    else:
+        eff_ip = ""
     origin_ip_tag = _extract_ip_tag(eff_ip, fallback_tag=local_ip_tag)
     tool_name = (o_cli or str(base_name or "client")).strip() or "client"
     prefix = f"{origin_ip_tag}-"
