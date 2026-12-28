@@ -1519,7 +1519,25 @@ class DifficultyEngine:
             float(row.get("presence_penalty", 0.3)),
         )
 
-    def _sticky(self, sid, effort, budget):
+    def _sticky(self, sid, effort, budget, lock_mode=False, msg_count=0, default_effort="high"):
+        if lock_mode:
+            anchor = msg_count >= 4
+            if not self.sticky_enabled or not sid or sid == "-":
+                return (default_effort, 0, True) if anchor else (effort, 0, False)
+            now = time.time()
+            with self._lock:
+                for k in [k for k, v in self._conv_effort.items() if now - v[2] > self.sticky_ttl_s]:
+                    self._conv_effort.pop(k, None)
+                if len(self._conv_effort) > self.conv_max:
+                    for k, _ in sorted(self._conv_effort.items(), key=lambda kv: kv[1][2])[:len(self._conv_effort) - self.conv_max]:
+                        self._conv_effort.pop(k, None)
+                prev = self._conv_effort.get(sid)
+                if prev:
+                    self._conv_effort[sid] = (prev[0], 0, now)
+                    return prev[0], 0, True
+                chosen = default_effort if anchor else effort
+                self._conv_effort[sid] = (chosen, 0, now)
+                return chosen, 0, anchor
         if not self.sticky_enabled or not sid or sid == "-":
             return effort, budget, False
         now = time.time()
@@ -1713,6 +1731,13 @@ class DifficultyEngine:
             except Exception:
                 pass
 
+        forced_thinking = bool(self.profile.get("forced_thinking"))
+        no_thinking_budget = bool(self.profile.get("disable_thinking_budget") or forced_thinking)
+        lock_effort = bool(self.profile.get("lock_session_effort"))
+        default_effort = str(self.profile.get("default_reasoning_effort") or "").strip().lower() or "high"
+        sampling_cfg = self.profile.get("sampling") if isinstance(self.profile.get("sampling"), dict) else {}
+        drop_top_k = bool(sampling_cfg.get("drop_top_k"))
+
         ctk = body.get("chat_template_kwargs")
         if not isinstance(ctk, dict):
             ctk = {}
@@ -1729,7 +1754,17 @@ class DifficultyEngine:
             or resp_effort_off
             or (vp_cfg is not None and vp_cfg.get("enable_thinking") is False)
         )
-        if inline_mode == "nothink":
+        if forced_thinking:
+            thinking_disabled = False
+            if ctk.get("enable_thinking") is False:
+                ctk.pop("enable_thinking", None)
+            if body.get("enable_thinking") is False:
+                body.pop("enable_thinking", None)
+            if inline_mode == "think":
+                ctk["enable_thinking"] = True
+                body["enable_thinking"] = True
+                body["chat_template_kwargs"] = ctk
+        elif inline_mode == "nothink":
             ctk["enable_thinking"] = False
             body["enable_thinking"] = False
             body["reasoning_effort"] = "off"
@@ -1740,11 +1775,15 @@ class DifficultyEngine:
             body["chat_template_kwargs"] = ctk
             thinking_disabled = False
 
-        # 采纳社区修复：画像配置 preserve_thinking: true 且未显式剥离时强制保留历史思考
-        if self.profile.get("preserve_thinking") and os.environ.get("STRATA_STRIP_THINKING", "0") != "1":
+        # 采纳社区修复：画像配置 preserve_thinking: true 且未显式剥离时强制保留历史思考；强制思考画像无条件保留
+        strip_env = os.environ.get("STRATA_STRIP_THINKING", "0") == "1"
+        if forced_thinking:
             ctk["preserve_thinking"] = True
             body["chat_template_kwargs"] = ctk
-        elif os.environ.get("STRATA_STRIP_THINKING", "0") == "1" and not is_responses_input:
+        elif self.profile.get("preserve_thinking") and not strip_env:
+            ctk["preserve_thinking"] = True
+            body["chat_template_kwargs"] = ctk
+        elif strip_env and not is_responses_input:
             self._strip_hist_thinking(raw_msgs)
 
         # 显式 X-Task-Type 优先，其次虚拟档位，其次多维分类器 v8.0
@@ -1762,13 +1801,13 @@ class DifficultyEngine:
         elif vp_cfg is not None:
             task = f"profile:{req_low}"
             fields = {
-                "temperature": vp_cfg.get("temperature", 0.7),
-                "top_p": vp_cfg.get("top_p", 0.9),
-                "top_k": (self.profile.get("sampling_thinking") or {}).get("top_k", 20),
-                "min_p": 0.0,
-                "presence_penalty": vp_cfg.get("presence_penalty", 0.3),
+                "temperature": sampling_cfg.get("temperature", vp_cfg.get("temperature", 0.7)) if sampling_cfg else vp_cfg.get("temperature", 0.7),
+                "top_p": sampling_cfg.get("top_p", vp_cfg.get("top_p", 0.9)) if sampling_cfg else vp_cfg.get("top_p", 0.9),
+                "top_k": None if drop_top_k else (self.profile.get("sampling_thinking") or {}).get("top_k", 20),
+                "min_p": sampling_cfg.get("min_p", 0.0) if sampling_cfg else 0.0,
+                "presence_penalty": None if sampling_cfg else vp_cfg.get("presence_penalty", 0.3),
                 "reasoning_effort": vp_cfg.get("effort", "low"),
-                "reasoning_budget_tokens": vp_cfg.get("budget", 4096),
+                "reasoning_budget_tokens": 0 if no_thinking_budget else vp_cfg.get("budget", 4096),
                 "max_tokens": default_mt,
             }
             meta["reason"] = f"虚拟档位({req_low})"
@@ -1777,45 +1816,76 @@ class DifficultyEngine:
             meta["score"] = dyn_sc
             meta["reason"] = dyn_why
             if not has_explicit_effort and not thinking_disabled:
-                dyn_ef, dyn_bg, stuck = self._sticky(sid, dyn_ef, dyn_bg)
+                prev_known = False
+                if lock_effort and self.sticky_enabled and sid and sid != "-":
+                    with self._lock:
+                        prev_known = sid in self._conv_effort
+                dyn_ef, dyn_bg, stuck = self._sticky(
+                    sid, dyn_ef, dyn_bg,
+                    lock_mode=lock_effort,
+                    msg_count=len(msgs),
+                    default_effort=default_effort,
+                )
                 meta["sticky"] = stuck
-            dyn_ef = cm.normalize_effort_for_profile(dyn_ef, self.profile) or dyn_ef
+                if lock_effort and stuck and not prev_known and len(msgs) >= 4:
+                    meta["reason"] = f"多轮缓存锚定({dyn_ef})"
+            dyn_ef = cm.normalize_effort_for_profile(dyn_ef, self.profile) or (default_effort if forced_thinking else dyn_ef)
             _ef0, _bg0, tp, top_p, pp = self._get_spec(dyn_label)
             task = f"auto:{dyn_label}"
             samp_base = (self.profile.get("sampling_non_thinking") if thinking_disabled else self.profile.get("sampling_thinking")) or {}
             fields = {
-                "temperature": samp_base.get("temperature", tp) if thinking_disabled else tp,
-                "top_p": samp_base.get("top_p", top_p) if thinking_disabled else top_p,
-                "top_k": samp_base.get("top_k", 20),
-                "min_p": samp_base.get("min_p", 0.0),
-                "presence_penalty": samp_base.get("presence_penalty", pp) if thinking_disabled else pp,
+                "temperature": sampling_cfg.get("temperature", tp) if sampling_cfg else (samp_base.get("temperature", tp) if thinking_disabled else tp),
+                "top_p": sampling_cfg.get("top_p", top_p) if sampling_cfg else (samp_base.get("top_p", top_p) if thinking_disabled else top_p),
+                "top_k": None if drop_top_k else samp_base.get("top_k", 20),
+                "min_p": sampling_cfg.get("min_p", samp_base.get("min_p", 0.0)) if sampling_cfg else samp_base.get("min_p", 0.0),
+                "presence_penalty": None if sampling_cfg else (samp_base.get("presence_penalty", pp) if thinking_disabled else pp),
                 "reasoning_effort": "off" if thinking_disabled else dyn_ef,
-                "reasoning_budget_tokens": 0 if thinking_disabled else dyn_bg,
+                "reasoning_budget_tokens": 0 if (thinking_disabled or no_thinking_budget) else dyn_bg,
                 "max_tokens": default_mt,
             }
 
         if body.get("reasoning_effort") is not None and not thinking_disabled:
             norm = cm.normalize_effort_for_profile(body["reasoning_effort"], self.profile)
+            if not norm and forced_thinking:
+                norm = default_effort
             if norm:
                 body["reasoning_effort"] = norm
-            self._remember(sid, body["reasoning_effort"], body.get("reasoning_budget_tokens") or 0)
+            if forced_thinking and resp_effort is not None:
+                resp_reasoning["effort"] = cm.normalize_effort_for_profile(resp_effort, self.profile) or default_effort
+            self._remember(sid, body["reasoning_effort"], 0 if no_thinking_budget else (body.get("reasoning_budget_tokens") or 0))
             meta["effort"] = body["reasoning_effort"]
         elif resp_effort is not None and not thinking_disabled:
-            # 尊重并原样保留 Responses 客户端显式传入的 reasoning.effort
-            norm = cm.normalize_effort_for_profile(resp_effort, self.profile) or str(resp_effort)
-            self._remember(sid, norm, body.get("reasoning_budget_tokens") or 0)
-            meta["effort"] = str(resp_effort)
+            norm = cm.normalize_effort_for_profile(resp_effort, self.profile)
+            if forced_thinking:
+                norm = norm or default_effort
+                resp_reasoning["effort"] = norm
+                self._remember(sid, norm, 0)
+                meta["effort"] = norm
+            else:
+                # 尊重并原样保留 Responses 客户端显式传入的 reasoning.effort
+                norm = norm or str(resp_effort)
+                self._remember(sid, norm, body.get("reasoning_budget_tokens") or 0)
+                meta["effort"] = str(resp_effort)
         elif not thinking_disabled:
             ef_val = cm.normalize_effort_for_profile(fields.get("reasoning_effort"), self.profile)
+            if not ef_val and forced_thinking:
+                ef_val = default_effort
             if ef_val:
                 body["reasoning_effort"] = ef_val
                 meta["effort"] = ef_val
-            if body.get("reasoning_budget_tokens") is None and fields.get("reasoning_budget_tokens"):
+            if not no_thinking_budget and body.get("reasoning_budget_tokens") is None and fields.get("reasoning_budget_tokens"):
                 body["reasoning_budget_tokens"] = int(fields["reasoning_budget_tokens"])
         else:
             meta["effort"] = str(resp_effort) if resp_effort_off else "off"
 
+        if no_thinking_budget:
+            body.pop("reasoning_budget_tokens", None)
+            body.pop("thinking_budget", None)
+
         for k in ("temperature", "top_p", "top_k", "min_p", "presence_penalty"):
+            if drop_top_k and k == "top_k":
+                body.pop("top_k", None)
+                continue
             if body.get(k) is None and fields.get(k) is not None:
                 body[k] = fields[k]
         if meta["output_budget"] is None:
@@ -2072,9 +2142,24 @@ def _responses_input_to_messages(inp):
     return out
 
 
-def apply_responses_sampling(body):
+def apply_responses_sampling(body, profile=None):
     """对 /v1/responses 注入稳妥默认采样（倒序跳过注入块与 reasoning，零 Prefix Cache 损耗）。"""
     if not isinstance(body, dict):
+        return
+    eff_profile = profile
+    if eff_profile is None and body.get("model"):
+        fam_id, matched = cm.match_model_profile(body.get("model"))
+        if fam_id == "mistral5" or (isinstance(matched.get("sampling"), dict) and matched["sampling"].get("drop_top_k")):
+            eff_profile = matched
+    samp = (eff_profile or {}).get("sampling") if isinstance((eff_profile or {}).get("sampling"), dict) else None
+    if samp and samp.get("drop_top_k"):
+        if body.get("temperature") is None and samp.get("temperature") is not None:
+            body["temperature"] = samp["temperature"]
+        if body.get("top_p") is None and samp.get("top_p") is not None:
+            body["top_p"] = samp["top_p"]
+        if body.get("min_p") is None and samp.get("min_p") is not None:
+            body["min_p"] = samp["min_p"]
+        body.pop("top_k", None)
         return
     inp = body.get("input")
     is_tool_turn = False
@@ -3021,14 +3106,24 @@ def _strip_workstyle(text):
     return _WORKSTYLE_BLOCK_RE.sub("", text).strip()
 
 
-def _build_cont_body(body, partial_text, mode, max_tokens_cap=24576):
-    """构造非流式补刀请求：强关思考、封顶正文预算、剥除开工提示。"""
+def _build_cont_body(body, partial_text, mode, max_tokens_cap=24576, profile=None):
+    """构造非流式补刀请求：强关思考（强制思考画像例外）、封顶正文预算、剥除开工提示。"""
     b = copy.deepcopy(body)
     b["stream"] = False
     b.pop("stream_options", None)
-    b["chat_template_kwargs"] = {"enable_thinking": False}
-    b["enable_thinking"] = False
-    b["reasoning_budget_tokens"] = 512
+    if (profile or {}).get("forced_thinking"):
+        ctk = dict(b.get("chat_template_kwargs")) if isinstance(b.get("chat_template_kwargs"), dict) else {}
+        ctk.pop("enable_thinking", None)
+        ctk["preserve_thinking"] = True
+        b["chat_template_kwargs"] = ctk
+        if b.get("enable_thinking") is False:
+            b.pop("enable_thinking", None)
+        b.pop("reasoning_budget_tokens", None)
+        b.pop("thinking_budget", None)
+    else:
+        b["chat_template_kwargs"] = {"enable_thinking": False}
+        b["enable_thinking"] = False
+        b["reasoning_budget_tokens"] = 512
     if isinstance(b.get("max_tokens"), int) and b["max_tokens"] > int(max_tokens_cap):
         b["max_tokens"] = int(max_tokens_cap)
     msgs = list(b.get("messages") or [])
@@ -4175,7 +4270,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     return
         elif proto == "responses":
             apply_responses_custom_exec_hint(body)
-            apply_responses_sampling(body)
+            apply_responses_sampling(body, profile=srv.profile)
             rg = detect_responses_loop_guards(body.get("input"))
             warn_hit, hard_hit, hard_reason = check_responses_loop_block(
                 rg, srv.loop_warn, srv.loop_block, srv.text_loop_block,
@@ -4458,7 +4553,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                         cont_rounds += 1
                         with srv.runtime_lock:
                             srv.runtime_stats["cont_rounds"] += 1
-                        cb = _build_cont_body(body, content0, mode, max_tokens_cap=srv.default_max_tokens)
+                        cb = _build_cont_body(body, content0, mode, max_tokens_cap=srv.default_max_tokens, profile=srv.profile)
                         c_data = self._call_backend_sync("/v1/chat/completions", cb, upstream_sid)
                         if not c_data:
                             break
@@ -4679,7 +4774,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
             cont_rounds += 1
             with srv.runtime_lock:
                 srv.runtime_stats["cont_rounds"] += 1
-            cb = _build_cont_body(body, "".join(out_text), mode, max_tokens_cap=max_tokens_cap)
+            cb = _build_cont_body(body, "".join(out_text), mode, max_tokens_cap=max_tokens_cap, profile=srv.profile)
 
             box, done_ev = {}, threading.Event()
             def _run_cont():

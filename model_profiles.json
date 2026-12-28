@@ -151,6 +151,85 @@
         "strata-nothink": {"effort": "off",    "budget": 0, "enable_thinking": false}
       }
     },
+    "mistral5": {
+      "display_name": "Mistral 5 Nano 家族",
+      "family": "mistral5",
+      "match_patterns": ["mistral[-_]?5", "nemochonk"],
+      "effort_levels": ["low", "high", "max"],
+      "allowed_reasoning_efforts": ["low", "high", "max"],
+      "default_reasoning_effort": "high",
+      "effort_map": {
+        "none": "low",
+        "minimal": "low",
+        "off": "low",
+        "disabled": "low",
+        "false": "low",
+        "0": "low",
+        "medium": "high",
+        "normal": "high",
+        "balanced": "high",
+        "default": "high",
+        "auto": "high",
+        "xhigh": "max",
+        "very_high": "max",
+        "very-high": "max",
+        "very high": "max",
+        "extreme": "max"
+      },
+      "preserve_thinking": true,
+      "forced_thinking": true,
+      "disable_thinking_budget": true,
+      "lock_session_effort": true,
+      "capability_tags": ["reasoning", "tools", "code", "vision"],
+      "modalities": {
+        "text": true,
+        "image": true,
+        "video": false,
+        "tools": true,
+        "thinking": true
+      },
+      "sampling": {
+        "temperature": 1.0,
+        "top_p": 1.0,
+        "min_p": 0.005,
+        "drop_top_k": true
+      },
+      "sampling_thinking": {
+        "temperature": 1.0,
+        "top_p": 1.0,
+        "min_p": 0.005
+      },
+      "sampling_non_thinking": {
+        "temperature": 1.0,
+        "top_p": 1.0,
+        "min_p": 0.005
+      },
+      "default_max_tokens": 24576,
+      "task_matrix": {
+        "coding":  {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005, "reasoning_effort": "high", "max_tokens": 24576},
+        "math":    {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005, "reasoning_effort": "max",  "max_tokens": 24576},
+        "tools":   {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005, "reasoning_effort": "high", "max_tokens": 16384},
+        "rag":     {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005, "reasoning_effort": "high", "max_tokens": 16384},
+        "writing": {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005, "reasoning_effort": "high", "max_tokens": 24576},
+        "chat":    {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005, "reasoning_effort": "low",  "max_tokens": 8192}
+      },
+      "auto_spec": {
+        "math_algorithm":   {"effort": "max",  "budget": 0, "temperature": 1.0, "top_p": 1.0, "min_p": 0.005},
+        "deep_engineering": {"effort": "max",  "budget": 0, "temperature": 1.0, "top_p": 1.0, "min_p": 0.005},
+        "coding_standard":  {"effort": "high", "budget": 0, "temperature": 1.0, "top_p": 1.0, "min_p": 0.005},
+        "agent_tool_err":   {"effort": "high", "budget": 0, "temperature": 1.0, "top_p": 1.0, "min_p": 0.005},
+        "general_balanced": {"effort": "high", "budget": 0, "temperature": 1.0, "top_p": 1.0, "min_p": 0.005},
+        "agent_tool":       {"effort": "high", "budget": 0, "temperature": 1.0, "top_p": 1.0, "min_p": 0.005},
+        "lightweight":      {"effort": "low",  "budget": 0, "temperature": 1.0, "top_p": 1.0, "min_p": 0.005},
+        "quick_reply":      {"effort": "low",  "budget": 0, "temperature": 1.0, "top_p": 1.0, "min_p": 0.005}
+      },
+      "virtual_overrides": {
+        "strata-fast":    {"effort": "low",  "budget": 0, "temperature": 1.0, "top_p": 1.0, "min_p": 0.005, "presence_penalty": null, "enable_thinking": true},
+        "strata-code":    {"effort": "high", "budget": 0, "temperature": 1.0, "top_p": 1.0, "min_p": 0.005, "presence_penalty": null, "enable_thinking": true},
+        "strata-deep":    {"effort": "max",  "budget": 0, "temperature": 1.0, "top_p": 1.0, "min_p": 0.005, "presence_penalty": null, "enable_thinking": true},
+        "strata-nothink": {"effort": "low",  "budget": 0, "temperature": 1.0, "top_p": 1.0, "min_p": 0.005, "presence_penalty": null, "enable_thinking": true}
+      }
+    },
     "deepseek_v4": {
       "display_name": "DeepSeek V4 家族",
       "match_patterns": ["deepseek[._-]?v4", "deepseek[-_]?r", "deepseek"],

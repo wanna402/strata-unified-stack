@@ -226,6 +226,9 @@ def normalize_effort_for_profile(effort, profile):
         return "high" if "high" in legal else (legal[-1] if legal else "medium")
     if val in ("minimal", "low"):
         return "low" if "low" in legal else legal[0]
+    default_ef = str((profile or {}).get("default_reasoning_effort") or "").strip().lower()
+    if default_ef and default_ef in legal:
+        return default_ef
     return legal[-1] if legal else val
 
 
