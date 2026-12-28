@@ -894,10 +894,34 @@ class SpeedTracker:
 # ============================================================
 #  5. 单槽准入队列：P0/P1/P2 + 防饿死 + 同级轮转防霸槽 + 补刀保序
 # ============================================================
+def _resolve_max_slots(node_cfg=None, default=1):
+    """按优先级解析并发槽位：STRATA_MAX_SLOTS > node.local.json (gateway.max_slots / max_slots) > 默认值(1)。"""
+    env_slots = os.environ.get("STRATA_MAX_SLOTS", "").strip()
+    if env_slots:
+        try:
+            return max(1, int(env_slots)), "env:STRATA_MAX_SLOTS"
+        except ValueError:
+            pass
+    cfg = node_cfg if isinstance(node_cfg, dict) else {}
+    gw = cfg.get("gateway") if isinstance(cfg.get("gateway"), dict) else {}
+    for src, raw in (
+        ("config:gateway.max_slots", gw.get("max_slots")),
+        ("config:max_slots", cfg.get("max_slots")),
+    ):
+        if raw is not None and not isinstance(raw, bool):
+            try:
+                val = int(raw)
+                if val >= 1:
+                    return val, src
+            except (TypeError, ValueError):
+                pass
+    return max(1, int(default)), "default"
+
+
 class ConcurrencyQueue:
     def __init__(self, target_host="127.0.0.1", target_port=8083, max_slots=1,
                  backend_api_key="", default_model="local-model", default_ctx=131072,
-                 queue_timeout_s=300.0, aging_after=2):
+                 queue_timeout_s=300.0, aging_after=2, max_slots_source="default"):
         self.target_host = target_host
         self.target_port = int(target_port)
         self.backend_api_key = backend_api_key
@@ -905,9 +929,11 @@ class ConcurrencyQueue:
         if env_slots:
             try:
                 max_slots = int(env_slots)
+                max_slots_source = "env:STRATA_MAX_SLOTS"
             except ValueError:
                 pass
         self.max_slots = max(1, int(max_slots))
+        self.max_slots_source = str(max_slots_source or "default")
         self.queue_timeout_s = _env_pos_float("STRATA_QUEUE_TIMEOUT", queue_timeout_s)
         self.aging_after = max(1, int(aging_after))
         self._lock = threading.Lock()
@@ -3664,8 +3690,11 @@ class StrataGatewayServer(ExclusiveThreadingHTTPServer):
         self.gpu = GPUTelemetry()
         self.billing = BillingTracker(os.path.join(RUNTIME_DIR, "billing_stats.json"), gw.get("billing"))
         self.speed = SpeedTracker(os.path.join(RUNTIME_DIR, "speed_stats.json"))
+        eff_max_slots, eff_max_slots_src = _resolve_max_slots(node_cfg, default=1)
         self.queue = ConcurrencyQueue(
             self.backend_host, self.backend_port,
+            max_slots=eff_max_slots,
+            max_slots_source=eff_max_slots_src,
             backend_api_key=self.backend_api_key,
             default_model=mdl.get("name") or mdl.get("id") or "local-model",
             default_ctx=mdl.get("max_context", 131072),
@@ -5004,6 +5033,7 @@ def main():
         "gateway",
         f"[START] node={node_cfg.get('node_id')} role={node_cfg.get('node_role')} "
         f"listen={args.host}:{args.listen} backend={srv.backend_host}:{srv.backend_port} "
+        f"max_slots={srv.queue.max_slots}({srv.queue.max_slots_source}) "
         f"family={node_cfg['_meta']['model_family']} sha={srv.mesh.core_sha256} "
         f"translate={srv.proto_translate}",
     )
