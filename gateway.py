@@ -2445,8 +2445,11 @@ def detect_responses_loop_guards(inp):
     return {"exact": _streak(exact_sigs), "name": _streak(call_names), "error": _streak(err_sigs), "text": text_hit}
 
 
-def preprocess_agent_loop_breaker(messages):
-    """2 楼连续报错软折叠逃逸 + 写盘 shell 命令豁免，返回 (new_msgs, squeezed, soft_hit, reason, hard_hit, hard_reason)。"""
+def preprocess_agent_loop_breaker(messages, loop_block=0):
+    """2 楼连续报错软折叠逃逸 + 写盘 shell 命令豁免，返回 (new_msgs, squeezed, soft_hit, reason, hard_hit, hard_reason)。
+
+    硬熔断仅在 loop_block > 0 时触发；“连续 45 次工具调用无写盘进展”降级为软告警日志，避免误杀长只读排查。
+    """
     if not isinstance(messages, list) or len(messages) < 4:
         return messages, 0, False, "", False, ""
     markers = ("blocked:", "[loop guard]", "has now been blocked or failed", "permission denied", "duplicate tool result omitted", "exit status 9009", "command not found", "不是内部或外部命令")
@@ -2480,11 +2483,11 @@ def preprocess_agent_loop_breaker(messages):
 
     soft_hit = bool(reasons)
     hard_hit, hard_reason = False, ""
-    if squeezed >= 6:
+    if loop_block > 0 and squeezed >= 6:
         hard_hit, hard_reason = True, f"累计超过 {squeezed // 2} 轮重复失败死循环"
 
-    # 静默重复检测（写盘 shell 命令视作有进展并豁免）
-    trailing = []
+    # 静默重复检测（写盘 shell 命令视作有进展并豁免；长只读排查仅记 WARNING 不硬熔断）
+    trailing, trailing_turns = [], 0
     for m in reversed(new_msgs):
         if not isinstance(m, dict):
             continue
@@ -2494,6 +2497,7 @@ def preprocess_agent_loop_breaker(messages):
                 break
         elif r == "assistant" and isinstance(m.get("tool_calls"), list) and m["tool_calls"]:
             progressed = False
+            turn_sigs = []
             for tc in m["tool_calls"]:
                 fn = (tc.get("function") or {}) if isinstance(tc, dict) else {}
                 nm = str(fn.get("name") or "").strip().lower()
@@ -2502,21 +2506,26 @@ def preprocess_agent_loop_breaker(messages):
                 if nm in _MUTATING_TOOLS or (nm in _SHELL_TOOLS and _SHELL_WRITE_RE.search(norm_a)):
                     progressed = True
                     break
-                trailing.append((nm, norm_a))
+                turn_sigs.append((nm, norm_a))
             if progressed:
                 break
+            if turn_sigs:
+                trailing.extend(turn_sigs)
+                trailing_turns += 1
     if trailing:
         cnt = {}
         for sig in trailing:
             cnt[sig] = cnt.get(sig, 0) + 1
         top, max_rep = max(cnt.items(), key=lambda kv: kv[1])
-        if max_rep >= 5:
+        rep_limit = max(5, loop_block) if loop_block > 0 else 0
+        if rep_limit > 0 and max_rep >= rep_limit:
             hard_hit, hard_reason = True, f"工具 {top[0]} 同参重复 {max_rep} 次（静默死循环）"
-        elif len(trailing) >= 45:
-            hard_hit, hard_reason = True, f"连续 {len(trailing)} 步无写盘进展"
         elif max_rep >= 3:
             soft_hit = True
             reasons.append(f"静默重复{top[0]}x{max_rep}")
+        if len(trailing) >= 45:
+            soft_hit = True
+            reasons.append(f"连续 {trailing_turns} 轮/{len(trailing)} 次工具调用无写盘进展")
     return new_msgs, squeezed, soft_hit, "; ".join(reasons), hard_hit, hard_reason
 
 
@@ -4269,13 +4278,17 @@ class GatewayHandler(BaseHTTPRequestHandler):
 
         # 死循环断路器（合体：四路 + 软折叠/写盘 shell 豁免）
         if target_path in ("/v1/chat/completions", "/chat/completions", "/v1/messages"):
+            loop_warn = srv.loop_warn
+            loop_block = srv.loop_block
+            text_loop_block = srv.text_loop_block
             msgs = body.get("messages") or []
-            msgs, _sq, soft_hit, _swhy, hard_hit, hwhy = preprocess_agent_loop_breaker(msgs)
+            msgs, _sq, soft_hit, swhy, hard_hit, hwhy = preprocess_agent_loop_breaker(msgs, loop_block=loop_block)
             body["messages"] = msgs
             if soft_hit:
                 with srv.runtime_lock:
                     srv.runtime_stats["loop_soft"] += 1
-            if hard_hit:
+                LOG.write_line("gateway", f"[LOOP][WARNING] sid={upstream_sid} {swhy}")
+            if loop_block > 0 and hard_hit:
                 with srv.runtime_lock:
                     srv.runtime_stats["loop_hard"] += 1
                 self._send_error_json(409, f"死循环断路器硬熔断: {hwhy}")
@@ -4283,9 +4296,6 @@ class GatewayHandler(BaseHTTPRequestHandler):
             _sig, exact_n = detect_tool_loop(msgs)
             _nm, name_n = detect_tool_name_loop(msgs)
             txt_n, _snip, _var = detect_assistant_text_loop(msgs)
-            loop_warn = srv.loop_warn
-            loop_block = srv.loop_block
-            text_loop_block = srv.text_loop_block
             if (loop_warn > 0 and (exact_n >= loop_warn or txt_n >= loop_warn)) or name_n >= 8:
                 with srv.runtime_lock:
                     srv.runtime_stats["loop_soft"] += 1
