@@ -211,7 +211,7 @@
         "tools":   {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005, "reasoning_effort": "high", "max_tokens": 16384},
         "rag":     {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005, "reasoning_effort": "high", "max_tokens": 16384},
         "writing": {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005, "reasoning_effort": "high", "max_tokens": 24576},
-        "chat":    {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005, "reasoning_effort": "low",  "max_tokens": 8192}
+        "chat":    {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005, "reasoning_effort": "high", "max_tokens": 8192}
       },
       "auto_spec": {
         "math_algorithm":   {"effort": "max",  "budget": 0, "temperature": 1.0, "top_p": 1.0, "min_p": 0.005},
@@ -220,7 +220,7 @@
         "agent_tool_err":   {"effort": "high", "budget": 0, "temperature": 1.0, "top_p": 1.0, "min_p": 0.005},
         "general_balanced": {"effort": "high", "budget": 0, "temperature": 1.0, "top_p": 1.0, "min_p": 0.005},
         "agent_tool":       {"effort": "high", "budget": 0, "temperature": 1.0, "top_p": 1.0, "min_p": 0.005},
-        "lightweight":      {"effort": "low",  "budget": 0, "temperature": 1.0, "top_p": 1.0, "min_p": 0.005},
+        "lightweight":      {"effort": "high", "budget": 0, "temperature": 1.0, "top_p": 1.0, "min_p": 0.005},
         "quick_reply":      {"effort": "low",  "budget": 0, "temperature": 1.0, "top_p": 1.0, "min_p": 0.005}
       },
       "virtual_overrides": {
