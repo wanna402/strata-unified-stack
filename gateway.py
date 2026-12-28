@@ -3708,6 +3708,30 @@ class StrataGatewayServer(ExclusiveThreadingHTTPServer):
                 self.auto_counts[k] = self.auto_counts.get(k, 0) + 1
 
 
+def _build_stats_auto_spec(profile):
+    """透传 auto_spec 并附加 min_p 与思考预算策略字段（不改动原始 profile，兼容旧字段）。"""
+    prof = profile if isinstance(profile, dict) else {}
+    raw = prof.get("auto_spec") or {}
+    if not isinstance(raw, dict):
+        return {}
+    samp = prof.get("sampling") if isinstance(prof.get("sampling"), dict) else {}
+    forced = bool(prof.get("forced_thinking"))
+    no_budget = bool(prof.get("disable_thinking_budget") or forced)
+    out = {}
+    for k, v in raw.items():
+        if not isinstance(v, dict):
+            continue
+        row = dict(v)
+        if "min_p" not in row and samp.get("min_p") is not None:
+            row["min_p"] = samp["min_p"]
+        if no_budget:
+            row["disable_thinking_budget"] = True
+        if forced:
+            row["forced_thinking"] = True
+        out[k] = row
+    return out
+
+
 class GatewayHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -3939,7 +3963,12 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 "active_requests": conc.get("active_requests") or [],
                 "waiting_queue": conc.get("waiting_queue") or [],
                 "strata_metrics": srv.queue.get_strata_metrics(),
-                "runtime": rt, "auto_spec": srv.profile.get("auto_spec") or {},
+                "runtime": rt, "auto_spec": _build_stats_auto_spec(srv.profile),
+                "profile_policy": {
+                    "forced_thinking": bool(srv.profile.get("forced_thinking")),
+                    "disable_thinking_budget": bool(srv.profile.get("disable_thinking_budget") or srv.profile.get("forced_thinking")),
+                    "preserve_thinking": bool(srv.profile.get("preserve_thinking")),
+                },
                 "auto_counts": ac, "recent_requests": rec,
                 "mesh": srv.mesh.build_mesh_snapshot(lstat),
             })

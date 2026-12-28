@@ -165,6 +165,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   th { text-align: left; padding: 9px 11px; color: var(--text-muted); border-bottom: 1px solid rgba(255,255,255,0.08); font-size: 11px; text-transform: uppercase; }
   td { padding: 10px 11px; border-bottom: 1px solid rgba(255,255,255,0.04); font-family: var(--mono); color: #cbd5e1; }
   tr:hover td { background: rgba(0,240,255,0.035); color: #fff; }
+  .auto-table th, .auto-table td { white-space: nowrap; padding: 9px 8px; }
+  .auto-table th:last-child, .auto-table td:last-child { text-align: right; }
+  .auto-table td.auto-sampling { font-size: 11.5px; }
   .key-pill { background: rgba(0,240,255,0.12); color: var(--accent); padding: 2px 7px; border-radius: 5px; font-size: 11px; border: 1px solid rgba(0,240,255,0.28); white-space: nowrap; display: inline-block; }
   .live-q-grid { display: grid; grid-template-columns: 1fr 1.4fr; gap: 12px; }
   @media (max-width: 900px) { .live-q-grid { grid-template-columns: 1fr; } }
@@ -353,7 +356,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     <div class="panel">
       <div class="panel-title"><span>🎯 多维自适应 8 档命中分布</span><span id="auto-tier-tag" style="font-size:11px;color:var(--accent);font-family:var(--mono);">-</span></div>
       <div style="overflow-x:auto;">
-        <table>
+        <table class="auto-table">
           <thead><tr><th>档位</th><th>effort / 思考预算</th><th>采样</th><th>命中次数</th></tr></thead>
           <tbody id="auto-tbody"></tbody>
         </table>
@@ -568,6 +571,29 @@ function fmtTokCompact(n) {
   n = Number(n) || 0;
   return n >= 1000 ? Math.round(n / 1024) + 'K tok' : n + ' tok';
 }
+function fmtAutoNum(v) {
+  if (v === null || v === undefined || v === '') return '-';
+  const n = Number(v);
+  if (!Number.isFinite(n)) return String(v);
+  return Number.isInteger(n) ? n.toFixed(1) : String(n);
+}
+function fmtAutoRowCells(sp, policy) {
+  const s = (sp && typeof sp === 'object') ? sp : {};
+  const p = (policy && typeof policy === 'object') ? policy : {};
+  const effort = s.effort || '-';
+  const rawBudget = s.budget ?? 0;
+  const isNativeThinking = Boolean(
+    s.disable_thinking_budget || p.disable_thinking_budget ||
+    ((s.forced_thinking || p.forced_thinking) && Number(rawBudget) === 0)
+  );
+  const effortText = isNativeThinking ? `${effort} / 原生` : `${effort} / ${fmt(rawBudget)}`;
+  const effortTitle = isNativeThinking ? '强制思考，无 token 预算截断' : '';
+  const hasMinP = s.min_p !== null && s.min_p !== undefined && s.min_p !== '' && Number.isFinite(Number(s.min_p)) && Number(s.min_p) > 0;
+  const samplingText = hasMinP
+    ? `${fmtAutoNum(s.temperature)} / ${fmtAutoNum(s.top_p)} / min_p ${Number(s.min_p)}`
+    : `${s.temperature ?? '-'} / ${s.top_p ?? '-'}`;
+  return { effortText, effortTitle, samplingText };
+}
 
 function renderLiveQueue(activeList, waitingList) {
   const actEl = document.getElementById('live-active-list');
@@ -698,12 +724,15 @@ async function refreshStats() {
     // Auto spec table
     const aspec = d.auto_spec || {};
     const acounts = d.auto_counts || {};
+    const ppolicy = d.profile_policy || {};
     document.getElementById('auto-tier-tag').innerText = d.model_family || '-';
     const order = ['math_algorithm','deep_engineering','coding_standard','agent_tool_err','general_balanced','agent_tool','lightweight','quick_reply'];
     document.getElementById('auto-tbody').innerHTML = order.map(k => {
       const sp = aspec[k] || {};
       const cnt = acounts[k] || 0;
-      return `<tr style="${cnt ? '' : 'opacity:0.65;'}"><td title="${esc(k)}">${esc(TASK_LABELS[k] || k)}</td><td>${esc(sp.effort||'-')} / ${fmt(sp.budget||0)}</td><td>${sp.temperature ?? '-'} / ${sp.top_p ?? '-'}</td><td style="color:${cnt ? '#00f0ff' : 'var(--text-muted)'};font-weight:700;">${cnt}</td></tr>`;
+      const cell = fmtAutoRowCells(sp, ppolicy);
+      const tAttr = cell.effortTitle ? ` title="${esc(cell.effortTitle)}"` : '';
+      return `<tr style="${cnt ? '' : 'opacity:0.65;'}"><td title="${esc(k)}">${esc(TASK_LABELS[k] || k)}</td><td${tAttr}>${esc(cell.effortText)}</td><td class="auto-sampling">${esc(cell.samplingText)}</td><td style="color:${cnt ? '#00f0ff' : 'var(--text-muted)'};font-weight:700;">${cnt}</td></tr>`;
     }).join('');
 
     // Recent table
