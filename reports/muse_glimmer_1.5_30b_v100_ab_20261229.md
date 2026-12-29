@@ -79,7 +79,7 @@
 
 ## 四、最终生效甜点配置
 
-- **启动列表模型名**：`2lou-v100-Muse-Glimmer-512k`（默认第 1 项；原 `2lou-v100-136-qwen4-320K` 完整保留为第 2 项）
+- **启动列表模型名**：`2lou-v100-136-Muse-Glimmer-512k`（默认第 1 项；原 `2lou-v100-136-qwen4-320K` 完整保留为第 2 项）
 - **引擎程序**：`E:\strata\glimmer\strata-glimmer.exe`（`0.1.94`, CUDA 12.9, `sm_70`）
 - **启动参数**（`config/node.local.json`）：
   ```text
@@ -95,3 +95,11 @@
 ## 五、回滚指引
 
 升级前配置与 `control 0.1.94` 已完整备份至 `E:\strata\backups\pre_0244_20261229\`，如需切换回原 Qwen4 模型，只需启动时选择第 2 项或执行 `start_strata.bat --profile qwen4`。
+
+## 六、服务端收口审计结论（2026-12-29）
+
+- **模型名全链路统一**：本机新模型名已统一补齐节点标识 `136`，定型为 `2lou-v100-136-Muse-Glimmer-512k`（`config/node.local.json` 别名列表同步清理无旧名残留，启动器与 `/v1/models` 动态同步）。
+- **模型卡与看板**：`/v1/models` 补齐 `max_model_len` 与本机 `model_family` 字段；`dashboard.py` 与 `BillingTracker` 全动态读取，无需硬编码。
+- **网关画像与缓存保护**：`muse_glimmer` 启用 `lock_session_effort: true` 防止多轮自动换档改写 system header 破坏 KV 前缀缓存；`/v1/responses` 默认采样改为尊重画像 `sampling`（`1.0 / 0.95 / 64`，不注入 `presence_penalty=0.3`）。
+- **超时与单槽**：`network.backend_timeout_s` 默认升至 `1200s`（支持 `STRATA_BACKEND_TIMEOUT_S` 覆盖），避免 `400K–445K` 冷 Prefill 误撞 `600s`；单槽保持 `max_slots=1`。
+- **视觉空闲卸载核查**：`strata-glimmer 0.1.94` 进程内运行 `mmproj`，无 `--elastic-idle-s` 等空闲卸载定时器参数（仅有 `--vision-mode auto|cpu|gpu`、`--mmproj-ram 0|1` 及无定时器的内部变量 `GLIMMER_VISION_GPU_RESIDENT`；`GLIMMER_VISION_GPU_FAST` 要求 `sm>=8.0` 不适用 Volta `sm_70`）。按规范维持 `--vision-mode auto`（闲置不加载，首次识图懒加载至 GPU 约增 4.3 GiB）。

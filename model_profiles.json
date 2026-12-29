@@ -389,6 +389,7 @@
       "preserve_thinking": true,
       "forced_thinking": true,
       "disable_thinking_budget": true,
+      "lock_session_effort": true,
       "capability_tags": ["reasoning", "tools", "code", "zh", "vision"],
       "sampling": {
         "temperature": 1.0,

@@ -2204,12 +2204,12 @@ def apply_responses_sampling(body, profile=None):
                 is_tool_turn = True
             break
     if body.get("temperature") is None:
-        body["temperature"] = 0.7
+        body["temperature"] = (samp.get("temperature") if (samp and samp.get("temperature") is not None) else 0.7)
     if body.get("top_p") is None:
-        body["top_p"] = 0.90 if is_tool_turn else 0.95
+        body["top_p"] = (samp.get("top_p") if (samp and samp.get("top_p") is not None) else (0.90 if is_tool_turn else 0.95))
     if body.get("top_k") is None:
-        body["top_k"] = ((eff_profile or {}).get("sampling_thinking") or {}).get("top_k", 20)
-    if body.get("presence_penalty") is None:
+        body["top_k"] = (samp.get("top_k") if (samp and samp.get("top_k") is not None) else ((eff_profile or {}).get("sampling_thinking") or {}).get("top_k", 20))
+    if body.get("presence_penalty") is None and not samp:
         body["presence_penalty"] = 0.3
 
 
@@ -3676,6 +3676,7 @@ class StrataGatewayServer(ExclusiveThreadingHTTPServer):
         self.backend_host = str(net.get("backend_host", "127.0.0.1"))
         self.backend_port = int(net.get("backend_port", 8083))
         self.backend_api_key = str(net.get("backend_api_key", ""))
+        self.backend_timeout_s = _env_pos_float("STRATA_BACKEND_TIMEOUT_S", net.get("backend_timeout_s", 1200.0))
         self.local_lan_ip = _detect_local_lan_ip(net.get("lan_ip", ""))
         self.local_ip_tag = _extract_ip_tag(self.local_lan_ip, fallback_tag="local")
         self.proto_translate = cm.resolve_protocol_translate(gw)
@@ -3962,6 +3963,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 virtual_profiles=srv.profiles_doc.get("virtual_profiles"),
                 vision_enabled=vis_en,
                 backend_online=st["backend_online"],
+                local_family=(srv.node_cfg.get("_meta") or {}).get("model_family", ""),
             )
             self._send_json(200, payload)
             return
@@ -4113,7 +4115,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
         try:
             _assert_latin1_headers(headers)
             srv.mesh.mark_dispatched(peer["node_id"])
-            conn = (http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection)(host, port, timeout=600)
+            conn = (http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection)(host, port, timeout=srv.backend_timeout_s)
             conn.request("POST", self.path, body=raw_body, headers=headers)
             resp = conn.getresponse()
             srv.mesh.record_peer_result(peer["node_id"], resp.status < 500)
@@ -4494,7 +4496,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 up_hdrs["anthropic-version"] = self.headers["anthropic-version"]
 
             t_up = time.time()
-            conn = http.client.HTTPConnection(srv.backend_host, srv.backend_port, timeout=600)
+            conn = http.client.HTTPConnection(srv.backend_host, srv.backend_port, timeout=srv.backend_timeout_s)
             conn.connect()
             with up_lock:
                 upstream_ref["conn"] = conn

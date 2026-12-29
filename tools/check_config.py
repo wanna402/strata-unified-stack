@@ -105,6 +105,20 @@ def main():
         if not ok:
             errors.append(f"{cap // 1024}K 水位异常: target={t_safe} > 0.90*guard={int(g_safe * 0.90)}")
 
+    raw_profs = cfg.get("engine_profiles") or cfg.get("models") or []
+    prof_summary = []
+    for idx, p_item in enumerate(raw_profs):
+        if not isinstance(p_item, dict):
+            continue
+        pid = p_item.get("id") or f"profile-{idx + 1}"
+        p_mid = p_item.get("local_model_id") or (p_item.get("model") or {}).get("local_model_id") or mdl.get("local_model_id")
+        p_name = p_item.get("name") or (p_item.get("model") or {}).get("name") or mdl.get("name")
+        p_ctx = p_item.get("max_context") or (p_item.get("model") or {}).get("max_context") or mdl.get("max_context")
+        if not isinstance(p_ctx, int) or p_ctx <= 0:
+            errors.append(f"engine_profile[{pid}] 非法 max_context={p_ctx}")
+        p_fam, _ = cm.match_model_profile(p_name)
+        prof_summary.append({"id": pid, "local_model_id": p_mid, "family": p_fam, "max_context": p_ctx})
+
     summary = {
         "node_id": cfg.get("node_id"),
         "display_name": cfg.get("display_name"),
@@ -114,13 +128,14 @@ def main():
         "core_sha256": sha,
         "sources": meta.get("sources"),
         "warnings": meta.get("warnings"),
-        "network": {"listen": f"{net.get('listen_host')}:{net.get('listen_port')}", "backend": f"{net.get('backend_host')}:{net.get('backend_port')}"},
+        "network": {"listen": f"{net.get('listen_host')}:{net.get('listen_port')}", "backend": f"{net.get('backend_host')}:{net.get('backend_port')}", "backend_timeout_s": net.get("backend_timeout_s")},
         "model": {"name": mdl.get("name"), "local_model_id": mdl.get("local_model_id"), "family": meta.get("model_family"), "max_context": mdl.get("max_context"), "capability_tags": meta.get("capability_tags")},
         "profile_policy": {"preserve_thinking": profile.get("preserve_thinking"), "effort_levels": profile.get("effort_levels"), "agent_tool": (profile.get("auto_spec") or {}).get("agent_tool")},
         "protocol_translate": meta.get("protocol_translate"),
         "loop_breaker": cm.resolve_loop_breaker_config(gw),
         "engine_mode": str((cfg.get("engine") or {}).get("mode") or "strata").lower(),
-        "engine_profiles_count": len(cfg.get("engine_profiles") or cfg.get("models") or []),
+        "engine_profiles_count": len(raw_profs),
+        "engine_profiles": prof_summary,
         "sidecars_enabled": [s.get("name") for s in (cfg.get("sidecars") or []) if isinstance(s, dict) and s.get("enabled")],
         "plugins": cfg.get("plugins"),
         "pruning": pruning,

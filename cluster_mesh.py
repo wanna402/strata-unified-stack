@@ -47,6 +47,7 @@ DEFAULT_NODE_CONFIG = {
         "backend_port": 8083,
         "backend_api_key": "",
         "queue_timeout_s": 300,
+        "backend_timeout_s": 1200,
         "sse_heartbeat_s": 5.0,
     },
     "model": {
@@ -874,8 +875,8 @@ class ClusterMesh:
             "peers": peers_out,
         }
 
-    def build_models_payload(self, local_model_id, local_ctx, virtual_profiles=None, vision_enabled=False, backend_online=True):
-        """动态 /v1/models 广播：本机与各 peer 的 context_length 均优先采用实时探针值。"""
+    def build_models_payload(self, local_model_id, local_ctx, virtual_profiles=None, vision_enabled=False, backend_online=True, local_family=""):
+        """动态 /v1/models 广播：本机与各 peer 的 context_length / max_model_len 均优先采用实时探针值。"""
         now = time.monotonic()
         now_ts = int(time.time())
         data = []
@@ -887,7 +888,8 @@ class ClusterMesh:
                 "created": now_ts,
                 "owned_by": owned_by,
                 "context_length": int(ctx or 0),
-                "meta": {"n_ctx": int(ctx or 0), "context_length": int(ctx or 0)},
+                "max_model_len": int(ctx or 0),
+                "meta": {"n_ctx": int(ctx or 0), "context_length": int(ctx or 0), "max_model_len": int(ctx or 0)},
                 "status": {"value": status},
                 "architecture": {
                     "input_modalities": ["text", "image"] if vis else ["text"],
@@ -898,22 +900,27 @@ class ClusterMesh:
                 item.update(extra)
             return item
 
+        local_extra = {"model_family": local_family} if local_family else None
         data.append(_entry(
             local_model_id,
             local_ctx,
             owned_by=self.node_cfg.get("node_id", "local"),
             status="loaded" if backend_online else "offline",
             vis=vision_enabled,
+            extra=local_extra,
         ))
         for vp_name, vp_cfg in (virtual_profiles or {}).items():
             if isinstance(vp_cfg, dict):
+                vp_extra = {"profile_label": vp_cfg.get("label", vp_name)}
+                if local_family:
+                    vp_extra["model_family"] = local_family
                 data.append(_entry(
                     vp_name,
                     local_ctx,
                     owned_by="strata-profile",
                     status="loaded" if backend_online else "offline",
                     vis=vision_enabled,
-                    extra={"profile_label": vp_cfg.get("label", vp_name)},
+                    extra=vp_extra,
                 ))
 
         with self._lock:
