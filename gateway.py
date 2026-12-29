@@ -801,6 +801,75 @@ class BillingTracker:
         }
 
 
+class AutoCountsTracker:
+    """8 档自适应命中计数按日落盘器（5s 防抖 + 原子写 + 跨 0 点自动切日）。"""
+
+    def __init__(self, path=None, flush_s=5.0):
+        self.path = path or os.path.join(RUNTIME_DIR, "auto_counts.json")
+        self.flush_s = float(flush_s)
+        self._lock = threading.Lock()
+        self._dirty = False
+        self._last_write = 0.0
+        self._day = time.strftime("%Y-%m-%d")
+        self._counts = self._load_today(self._day)
+        atexit.register(lambda: self.flush(force=True))
+
+    def _load_today(self, day):
+        if os.path.isfile(self.path):
+            try:
+                with open(self.path, "r", encoding="utf-8-sig") as f:
+                    d = json.load(f)
+                if isinstance(d, dict) and d.get("date") == day and isinstance(d.get("counts"), dict):
+                    out = {}
+                    for k, v in d["counts"].items():
+                        iv = int(v or 0)
+                        if iv > 0:
+                            out[str(k)] = iv
+                    return out
+            except Exception:
+                pass
+        return {}
+
+    def _roll_day_locked(self):
+        today = time.strftime("%Y-%m-%d")
+        if today != self._day:
+            self._day = today
+            self._counts = {}
+            self._dirty = True
+
+    def increment(self, tier_key):
+        k = str(tier_key or "").strip()
+        if not k:
+            return
+        with self._lock:
+            self._roll_day_locked()
+            self._counts[k] = self._counts.get(k, 0) + 1
+            self._dirty = True
+            self._flush_locked(force=False)
+
+    def snapshot(self):
+        with self._lock:
+            self._roll_day_locked()
+            return dict(self._counts)
+
+    def _flush_locked(self, force=False):
+        if not self._dirty:
+            return
+        now = time.monotonic()
+        if not force and (now - self._last_write) < self.flush_s:
+            return
+        try:
+            _atomic_write_json(self.path, {"date": self._day, "counts": self._counts})
+            self._dirty = False
+            self._last_write = now
+        except Exception:
+            pass
+
+    def flush(self, force=False):
+        with self._lock:
+            self._flush_locked(force=force)
+
+
 class SpeedTracker:
     BURST_IDLE_RESET_S = 300.0
     BURST_MAX_SAMPLES = 20
@@ -3296,20 +3365,41 @@ def _extract_usage_owner(payload):
 
 
 def _parse_usage_tokens(usage_obj, prev_p=0, prev_c=0, prev_cac=0, prev_reas=0):
-    """统一解析 prompt/completion/cached/reasoning token；保留已有正值避免被 0/None 覆盖。"""
+    """统一解析 prompt/completion/cached/reasoning token；兼容 OpenAI Chat/Responses 与 Anthropic 原生拆分语义。"""
     if not isinstance(usage_obj, dict):
         return prev_p, prev_c, prev_cac, prev_reas
-    p_tok = int(usage_obj.get("prompt_tokens") or usage_obj.get("input_tokens") or prev_p)
+    has_prompt = "prompt_tokens" in usage_obj and usage_obj.get("prompt_tokens") is not None
+    has_input = "input_tokens" in usage_obj and usage_obj.get("input_tokens") is not None
+    has_cc = "cache_creation_input_tokens" in usage_obj and usage_obj.get("cache_creation_input_tokens") is not None
+    has_cr = "cache_read_input_tokens" in usage_obj and usage_obj.get("cache_read_input_tokens") is not None
+    if has_prompt:
+        p_tok = max(0, int(usage_obj.get("prompt_tokens") or 0)) or prev_p
+    elif has_cc or has_cr:
+        # Anthropic 原生拆分语义：总输入 = input_tokens + cache_creation_input_tokens + cache_read_input_tokens
+        total_in = (
+            max(0, int(usage_obj.get("input_tokens") or 0))
+            + max(0, int(usage_obj.get("cache_creation_input_tokens") or 0))
+            + max(0, int(usage_obj.get("cache_read_input_tokens") or 0))
+        )
+        p_tok = (total_in or prev_p) if (has_input or has_cc) else max(prev_p, total_in)
+    elif has_input:
+        raw_in = max(0, int(usage_obj.get("input_tokens") or 0))
+        # message_delta 缺失缓存拆分字段时，不得用更小的 input_tokens 覆盖 message_start 的 prev_p
+        p_tok = raw_in if raw_in >= prev_p else prev_p
+    else:
+        p_tok = prev_p
     c_tok = int(usage_obj.get("completion_tokens") or usage_obj.get("output_tokens") or prev_c)
     ptd = usage_obj.get("prompt_tokens_details") if isinstance(usage_obj.get("prompt_tokens_details"), dict) else {}
     itd = usage_obj.get("input_tokens_details") if isinstance(usage_obj.get("input_tokens_details"), dict) else {}
     otd = usage_obj.get("output_tokens_details") if isinstance(usage_obj.get("output_tokens_details"), dict) else {}
-    cac_tok = int(
-        ptd.get("cached_tokens")
-        or itd.get("cached_tokens")
-        or usage_obj.get("cache_read_input_tokens")
-        or prev_cac
-    )
+    if "cached_tokens" in ptd and ptd.get("cached_tokens") is not None:
+        cac_tok = max(0, int(ptd.get("cached_tokens") or 0))
+    elif "cached_tokens" in itd and itd.get("cached_tokens") is not None:
+        cac_tok = max(0, int(itd.get("cached_tokens") or 0))
+    elif has_cr:
+        cac_tok = max(0, int(usage_obj.get("cache_read_input_tokens") or 0))
+    else:
+        cac_tok = prev_cac
     reas_tok = int(otd.get("reasoning_tokens") or prev_reas)
     return p_tok, c_tok, cac_tok, reas_tok
 
@@ -4063,7 +4153,7 @@ class StrataGatewayServer(ExclusiveThreadingHTTPServer):
         )
         self.runtime_lock = threading.Lock()
         self.runtime_stats = {"guard_triggers": 0, "guard_saved_tokens": 0, "loop_soft": 0, "loop_hard": 0, "cont_rounds": 0}
-        self.auto_counts = {}
+        self.auto_counts = AutoCountsTracker(os.path.join(RUNTIME_DIR, "auto_counts.json"))
         self.recent = []
         super().__init__(server_address, handler_cls)
 
@@ -4128,14 +4218,13 @@ class StrataGatewayServer(ExclusiveThreadingHTTPServer):
         return eff_ttft_ms, disp_tps
 
     def record_recent(self, entry):
+        task = str(entry.get("task") or "")
         with self.runtime_lock:
             self.recent.append(entry)
             if len(self.recent) > 40:
                 self.recent = self.recent[-40:]
-            task = str(entry.get("task") or "")
-            if task.startswith("auto:"):
-                k = task[5:]
-                self.auto_counts[k] = self.auto_counts.get(k, 0) + 1
+        if task.startswith("auto:"):
+            self.auto_counts.increment(task[5:])
 
 
 def _build_stats_auto_spec(profile):
@@ -4390,9 +4479,9 @@ class GatewayHandler(BaseHTTPRequestHandler):
             spd["prefill_display_tps"] = pre_disp
             spd["decode_display_tps"] = dec_disp
             lstat = srv.local_cluster_status(conc=conc, sm=sm, spd=spd)
+            ac = srv.auto_counts.snapshot()
             with srv.runtime_lock:
                 rt = dict(srv.runtime_stats)
-                ac = dict(srv.auto_counts)
                 rec = list(reversed(srv.recent[-25:]))
             self._send_json(200, {
                 "status": "ok", "today": today, "month": month,
