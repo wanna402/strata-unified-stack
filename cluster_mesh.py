@@ -820,7 +820,7 @@ class ClusterMesh:
         eng_cfg = self.node_cfg.get("engine") or {}
         gpu = gpu_status or {}
         git_commit, git_dirty = get_git_info(self.base_dir)
-        vision_en = bool((eng_cfg.get("vision") or {}).get("enabled", False))
+        vision_en = bool((eng_cfg.get("vision") or {}).get("enabled", False)) or ("--mmproj" in [str(x) for x in (eng_cfg.get("args") or [])])
         eff_ctx = int(slot_ctx or model_cfg.get("max_context") or 0)
         eff_redline = int(guard_redline or calc_context_guard_thresholds(eff_ctx, (self.node_cfg.get("gateway") or {}).get("pruning"))[0])
         return {

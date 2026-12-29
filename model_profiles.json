@@ -371,6 +371,69 @@
         "quick_reply":      {"effort": "low",    "budget": 1024,  "temperature": 0.6, "top_p": 0.90, "presence_penalty": 0.0}
       }
     },
+    "muse_glimmer": {
+      "display_name": "Muse-Glimmer 家族",
+      "match_patterns": ["muse[-_]?glimmer", "glimmer"],
+      "effort_levels": ["low", "medium", "high", "xhigh"],
+      "default_reasoning_effort": "high",
+      "effort_map": {
+        "none": "low",
+        "off": "low",
+        "minimal": "low",
+        "disabled": "low",
+        "false": "low",
+        "max": "xhigh",
+        "maximum": "xhigh",
+        "extreme": "xhigh"
+      },
+      "preserve_thinking": true,
+      "forced_thinking": true,
+      "disable_thinking_budget": true,
+      "capability_tags": ["reasoning", "tools", "code", "zh", "vision"],
+      "sampling": {
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 64,
+        "min_p": 0.0
+      },
+      "sampling_thinking": {
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 64,
+        "min_p": 0.0
+      },
+      "sampling_non_thinking": {
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 64,
+        "min_p": 0.0
+      },
+      "default_max_tokens": 24576,
+      "task_matrix": {
+        "coding":  {"temperature": 1.0, "top_p": 0.95, "top_k": 64, "min_p": 0.0, "reasoning_effort": "high",   "max_tokens": 24576},
+        "math":    {"temperature": 1.0, "top_p": 0.95, "top_k": 64, "min_p": 0.0, "reasoning_effort": "xhigh",  "max_tokens": 24576},
+        "tools":   {"temperature": 1.0, "top_p": 0.95, "top_k": 64, "min_p": 0.0, "reasoning_effort": "medium", "max_tokens": 16384},
+        "rag":     {"temperature": 1.0, "top_p": 0.95, "top_k": 64, "min_p": 0.0, "reasoning_effort": "medium", "max_tokens": 16384},
+        "writing": {"temperature": 1.0, "top_p": 0.95, "top_k": 64, "min_p": 0.0, "reasoning_effort": "high",   "max_tokens": 24576},
+        "chat":    {"temperature": 1.0, "top_p": 0.95, "top_k": 64, "min_p": 0.0, "reasoning_effort": "low",    "max_tokens": 8192}
+      },
+      "auto_spec": {
+        "math_algorithm":   {"effort": "xhigh",  "budget": 0, "temperature": 1.0, "top_p": 0.95, "presence_penalty": 0.0},
+        "deep_engineering": {"effort": "xhigh",  "budget": 0, "temperature": 1.0, "top_p": 0.95, "presence_penalty": 0.0},
+        "coding_standard":  {"effort": "high",   "budget": 0, "temperature": 1.0, "top_p": 0.95, "presence_penalty": 0.0},
+        "agent_tool_err":   {"effort": "high",   "budget": 0, "temperature": 1.0, "top_p": 0.95, "presence_penalty": 0.0},
+        "general_balanced": {"effort": "medium", "budget": 0, "temperature": 1.0, "top_p": 0.95, "presence_penalty": 0.0},
+        "agent_tool":       {"effort": "medium", "budget": 0, "temperature": 1.0, "top_p": 0.95, "presence_penalty": 0.0},
+        "lightweight":      {"effort": "low",    "budget": 0, "temperature": 1.0, "top_p": 0.95, "presence_penalty": 0.0},
+        "quick_reply":      {"effort": "low",    "budget": 0, "temperature": 1.0, "top_p": 0.95, "presence_penalty": 0.0}
+      },
+      "virtual_overrides": {
+        "strata-fast":    {"effort": "low",   "budget": 0, "temperature": 1.0, "top_p": 0.95, "enable_thinking": true},
+        "strata-code":    {"effort": "high",  "budget": 0, "temperature": 1.0, "top_p": 0.95, "enable_thinking": true},
+        "strata-deep":    {"effort": "xhigh", "budget": 0, "temperature": 1.0, "top_p": 0.95, "enable_thinking": true},
+        "strata-nothink": {"effort": "low",   "budget": 0, "temperature": 1.0, "top_p": 0.95, "enable_thinking": true}
+      }
+    },
     "gemma4": {
       "display_name": "Gemma 4 家族",
       "match_patterns": ["gemma[-_]?4", "gemma"],

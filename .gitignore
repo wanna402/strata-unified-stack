@@ -1,6 +1,7 @@
 # 模型权重、引擎与控制端（严禁入库）
 /models/
 /q4-lite/
+/glimmer/
 /control/
 /engine/
 /downloads/

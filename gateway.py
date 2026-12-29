@@ -2177,6 +2177,8 @@ def apply_responses_sampling(body, profile=None):
         fam_id, matched = cm.match_model_profile(body.get("model"))
         if fam_id == "mistral5" or (isinstance(matched.get("sampling"), dict) and matched["sampling"].get("drop_top_k")):
             eff_profile = matched
+    elif profile is not None:
+        eff_profile = profile
     samp = (eff_profile or {}).get("sampling") if isinstance((eff_profile or {}).get("sampling"), dict) else None
     if samp and samp.get("drop_top_k"):
         if body.get("temperature") is None and samp.get("temperature") is not None:
@@ -2206,7 +2208,7 @@ def apply_responses_sampling(body, profile=None):
     if body.get("top_p") is None:
         body["top_p"] = 0.90 if is_tool_turn else 0.95
     if body.get("top_k") is None:
-        body["top_k"] = 20
+        body["top_k"] = ((eff_profile or {}).get("sampling_thinking") or {}).get("top_k", 20)
     if body.get("presence_penalty") is None:
         body["presence_penalty"] = 0.3
 
@@ -3952,7 +3954,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 return
             st = srv.queue.get_dynamic_status(srv.pruning_cfg)
             mdl = srv.node_cfg.get("model") or {}
-            vis_en = bool(((srv.node_cfg.get("engine") or {}).get("vision") or {}).get("enabled", False))
+            eng_cfg = srv.node_cfg.get("engine") or {}
+            vis_en = bool((eng_cfg.get("vision") or {}).get("enabled", False)) or ("--mmproj" in [str(x) for x in (eng_cfg.get("args") or [])])
             payload = srv.mesh.build_models_payload(
                 local_model_id=mdl.get("local_model_id") or st["model_name"],
                 local_ctx=st["slot_ctx"] or mdl.get("max_context", 131072),
@@ -5003,6 +5006,27 @@ class GatewayHandler(BaseHTTPRequestHandler):
 
 def main():
     node_cfg, profile, profiles_doc = cm.load_node_config(BASE_DIR)
+    active_pid = str(os.environ.get("STRATA_ACTIVE_PROFILE") or "").strip().lower()
+    if active_pid:
+        raw_profs = node_cfg.get("engine_profiles") or node_cfg.get("models") or []
+        for idx, p_item in enumerate(raw_profs):
+            if not isinstance(p_item, dict):
+                continue
+            cand_id = str(p_item.get("id") or p_item.get("name") or f"profile-{idx + 1}").strip().lower()
+            if cand_id == active_pid:
+                mdl = dict(node_cfg.get("model") or {})
+                if isinstance(p_item.get("model"), dict):
+                    mdl = cm.deep_merge(mdl, p_item["model"])
+                for k in ("id", "name", "local_model_id", "arch", "backend", "max_context", "aliases"):
+                    if k in p_item:
+                        mdl[k] = p_item[k]
+                node_cfg["model"] = mdl
+                if isinstance(p_item.get("engine"), dict):
+                    node_cfg["engine"] = cm.deep_merge(node_cfg.get("engine") or {}, p_item["engine"])
+                fam_id, profile = cm.match_model_profile(mdl.get("name") or mdl.get("id") or "", profiles_doc)
+                node_cfg.setdefault("_meta", {})["model_family"] = fam_id
+                node_cfg["_meta"]["capability_tags"] = list(profile.get("capability_tags") or [])
+                break
     net = node_cfg.get("network") or {}
     ap = argparse.ArgumentParser(description="Strata 统一核心网关")
     ap.add_argument("--host", default=net.get("listen_host", "0.0.0.0"))

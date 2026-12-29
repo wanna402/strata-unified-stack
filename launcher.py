@@ -239,6 +239,13 @@ def apply_engine_profile(node_cfg, profile_item):
     if isinstance(profile_item.get("engine"), dict):
         cfg["engine"] = cm.deep_merge(cfg.get("engine") or {}, profile_item["engine"])
     cfg["_active_profile"] = str(profile_item.get("name") or profile_item.get("id") or "")
+    cfg["_active_profile_id"] = str(profile_item.get("id") or "")
+    mdl_name = str(mdl.get("name") or mdl.get("id") or "")
+    fam_id, fam_prof = cm.match_model_profile(mdl_name, base_dir=BASE_DIR)
+    meta = dict(cfg.get("_meta") or {})
+    meta["model_family"] = fam_id
+    meta["capability_tags"] = list(fam_prof.get("capability_tags") or [])
+    cfg["_meta"] = meta
     return cfg
 
 
@@ -1237,9 +1244,13 @@ def start_gateway(node_cfg, theme_mode=None):
         return None
     log_stage("网关", f"正在启动统一网关 :{port} → :{target} ...", "info", theme_mode)
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    gw_env = dict(os.environ)
+    active_pid = str(node_cfg.get("_active_profile_id") or "").strip()
+    if active_pid:
+        gw_env["STRATA_ACTIVE_PROFILE"] = active_pid
     proc = subprocess.Popen(
         [sys.executable, GATEWAY_PY, "--host", host, "--listen", str(port), "--target", str(target)],
-        cwd=BASE_DIR, creationflags=flags,
+        cwd=BASE_DIR, env=gw_env, creationflags=flags,
     )
     g_child_procs.append(proc)
     for _ in range(45):

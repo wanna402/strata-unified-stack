@@ -60,7 +60,7 @@ def kill_port(port):
 
 
 def kill_strata_exes():
-    for proc_name in ("strata-q4-lite.exe", "strata.exe", "strata-vision.exe"):
+    for proc_name in ("strata-q4-lite.exe", "strata.exe", "strata-vision.exe", "strata-glimmer.exe", "strata-muse.exe"):
         subprocess.run(["taskkill", "/F", "/IM", proc_name], capture_output=True, timeout=10)
 
 
