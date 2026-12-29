@@ -2,11 +2,14 @@
 
 本仓库为全网统一 Strata 标准推理栈。所有接入本仓库的节点与 AI 代理必须严格遵守以下规则：
 
-## 1. 节点角色与只读保护
-- 在 `config/node.local.json` 中检查 `node_role`：
-  - 若 `node_role == "follower"`：**严禁修改任何 Git 追踪的核心文件**（`gateway.py`、`dashboard.py`、`cluster_mesh.py`、`launcher.py`、`stop_services.py`、`model_profiles.json`、`start_stack.bat`、`stop_stack.bat`、`tools/*.py`、`plugins/*`）。
-  - 所有单机特化差异（端口、模型路径、引擎参数、对端列表、插件开关、协议翻译开关、裁剪水位等）**必须且只能**写入不进 Git 的 `config/node.local.json` 或 `config/node.patch.json`（JSON Deep Merge 覆写）。
-  - 若确需修复公共核心代码，应回主建仓机（`node_role == "maintainer"`）修改、提交后，再在从节点运行 `python tools/sync_node.py` 安全同步。
+## 1. 节点角色与对等协作规则
+- 所有单机特化差异（端口、模型路径、引擎参数、对端列表、插件开关、协议翻译开关、裁剪水位等）**必须且只能**写入不进 Git 的 `config/node.local.json` 或 `config/node.patch.json`（JSON Deep Merge 覆写）。
+- **对等更新模式（默认推荐）**：两台节点版本一致且工作区洁净时，任意节点都可作为本次更新源修改核心代码、提交并 `git push origin main`；另一节点通过大屏「一键更新网关」或 `python tools/sync_node.py` 执行 `--ff-only` 快进同步。
+- **避免分叉与单边未推送**：严禁两台节点同时各自提交不同改动。
+  - 单边改了未提交（`dirty`）：本机先决定提交并 `push`，或清理/暂存（`git stash`）；另一边拉远端不会收到改动。
+  - 单边已提交未 `push`：大屏会提示「待同步 / 版本漂移」，本机一键更新会提示「本地领先远端 N 个提交」，补执行 `git push origin main` 后另一边再一键更新。
+  - 两边已分叉：`--ff-only` 会安全中止保护，需先在一台手动 `git pull --rebase origin main` 或 merge 解决冲突并 `push`，再同步另一台。
+- 若某个节点需要开启严格只读保护，将其 `config/node.local.json` 的 `node_role` 设为 `"follower"` 即可提醒代理不直接改动核心追踪文件。
 
 ## 2. 严禁触碰的本地资产
 - 绝对禁止修改、删除或向 Git 提交：`models/`、`<external-models>/`、`q4-lite/`、`control/`、`engine/`、`config/*.local.json`、`config/node.patch.json`、`runtime/`、`logs/`、`backups/`。

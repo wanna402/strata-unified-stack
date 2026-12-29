@@ -281,7 +281,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <div class="pill"><span class="dot dot-blue" id="mesh-dot"></span><span id="hdr-mesh">Mesh: 探测中</span></div>
         <a href="__BACKEND_URL__/" target="_blank" class="btn">💬 原生 WebUI</a>
         <button class="btn" onclick="refreshAll()">⚡ 刷新</button>
-        <button class="btn btn-update" id="btn-update-gw" onclick="triggerGatewayUpdate(false)">🔄 一键更新网关<span id="update-new-badge" class="badge badge-warn" style="display:none;margin-left:4px;padding:1px 5px;font-size:10px;">新版本</span></button>
+        <button class="btn btn-update" id="btn-update-gw" onclick="triggerGatewayUpdate(false)">🔄 一键更新网关<span id="update-new-badge" class="badge badge-warn" style="display:none;margin-left:4px;padding:1px 5px;font-size:10px;">待同步</span></button>
         <button class="btn" onclick="exportStats()">📦 导出 JSON</button>
       </div>
     </div>
@@ -620,12 +620,10 @@ function renderMesh(mesh, meta) {
   const onlinePeers = peers.filter(p => p.online).length;
   const updBtn = document.getElementById('btn-update-gw');
   const updBadge = document.getElementById('update-new-badge');
-  const hasNewFromMaintainer = peers.some(p =>
-    p.online && p.node_role === 'maintainer' && p.core_sha256 && p.core_sha256 !== '-' && p.core_sha256 !== local.core_sha256
-  ) || (local.node_role === 'follower' && Boolean(mesh.has_drift));
+  const hasPeerDrift = Boolean(mesh.has_drift);
   if (updBtn && updBadge) {
-    updBtn.classList.toggle('has-update', hasNewFromMaintainer);
-    updBadge.style.display = hasNewFromMaintainer ? 'inline-block' : 'none';
+    updBtn.classList.toggle('has-update', hasPeerDrift);
+    updBadge.style.display = hasPeerDrift ? 'inline-block' : 'none';
   }
   if (mesh.has_drift) {
     sum.className = 'badge badge-warn';
