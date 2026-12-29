@@ -3993,6 +3993,7 @@ class GatewayUpdateManager:
         boot_id="",
         restart_callback=None,
         active_count_fn=None,
+        version_state_fn=None,
         logs_dir=LOGS_DIR,
     ):
         self.base_dir = base_dir
@@ -4001,6 +4002,7 @@ class GatewayUpdateManager:
         self.boot_id = boot_id or secrets.token_hex(8)
         self.restart_callback = restart_callback
         self.active_count_fn = active_count_fn or (lambda: 0)
+        self.version_state_fn = version_state_fn
         self.logs_dir = logs_dir
         self._lock = threading.Lock()
         self._state = {
@@ -4028,10 +4030,18 @@ class GatewayUpdateManager:
 
     def status_payload(self):
         git_commit, _ = cm.get_git_info(self.base_dir)
-        core_sha = cm.compute_core_sha256(self.base_dir)
+        disk_sha = cm.compute_core_sha256(self.base_dir)
         out = self.snapshot()
         out["git_commit"] = git_commit
-        out["core_sha256"] = core_sha
+        if self.version_state_fn is not None:
+            vs = self.version_state_fn()
+            out["version"] = vs["running_version"]
+            out["disk_version"] = vs["disk_version"]
+            out["core_sha256"] = vs["running_core_sha256"]
+            out["disk_core_sha256"] = vs["disk_core_sha256"]
+            out["pending_restart"] = vs["pending_restart"]
+        else:
+            out["core_sha256"] = disk_sha
         out["boot_id"] = self.boot_id
         out["node_role"] = self.node_role
         out["active_requests"] = int(self.active_count_fn() or 0)
@@ -4325,6 +4335,7 @@ class StrataGatewayServer(ExclusiveThreadingHTTPServer):
             listen_port=listen_port,
             boot_id=self.boot_id,
             active_count_fn=lambda: int(self.queue.snapshot().get("active_text") or 0) + int(self.queue.snapshot().get("queue_length") or 0),
+            version_state_fn=self.mesh.get_version_state,
         )
         self.runtime_lock = threading.Lock()
         self.runtime_stats = {"guard_triggers": 0, "guard_saved_tokens": 0, "loop_soft": 0, "loop_hard": 0, "cont_rounds": 0}
@@ -4544,10 +4555,13 @@ class GatewayHandler(BaseHTTPRequestHandler):
 
         if path in ("/health", "/api/health", "/ping"):
             st = srv.queue.get_dynamic_status(srv.pruning_cfg)
+            vs = srv.mesh.get_version_state()
             self._send_json(200, {
                 "status": "ok", "service": "strata-gateway",
                 "node_id": srv.node_cfg.get("node_id"), "backend_up": st["backend_online"],
-                "model": st["model_name"], "core_sha256": srv.mesh.core_sha256,
+                "model": st["model_name"], "version": vs["running_version"],
+                "disk_version": vs["disk_version"], "core_sha256": vs["running_core_sha256"],
+                "disk_core_sha256": vs["disk_core_sha256"], "pending_restart": vs["pending_restart"],
             })
             return
 
@@ -4663,7 +4677,9 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 "status": "ok", "today": today, "month": month,
                 "model_family": (srv.node_cfg.get("_meta") or {}).get("model_family"),
                 "git_commit": lstat["git_commit"], "git_dirty": lstat["git_dirty"],
-                "core_sha256": lstat["core_sha256"],
+                "version": lstat["version"], "disk_version": lstat["disk_version"],
+                "core_sha256": lstat["core_sha256"], "disk_core_sha256": lstat["disk_core_sha256"],
+                "pending_restart": lstat["pending_restart"],
                 "pricing_standard": pmeta["standard"], "active_tier": tier,
                 "billing_today": bill_all.get(today, {}), "billing_month": m_sum,
                 "billing_all": bill_all, "speed_today": spd,
@@ -5776,7 +5792,7 @@ def main():
         f"[START] node={node_cfg.get('node_id')} role={node_cfg.get('node_role')} "
         f"listen={args.host}:{args.listen} backend={srv.backend_host}:{srv.backend_port} "
         f"max_slots={srv.queue.max_slots}({srv.queue.max_slots_source}) "
-        f"family={node_cfg['_meta']['model_family']} sha={srv.mesh.core_sha256} "
+        f"family={node_cfg['_meta']['model_family']} ver={srv.mesh.running_version or '-'} sha={srv.mesh.core_sha256} "
         f"translate={srv.proto_translate}",
     )
     try:

@@ -456,7 +456,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <div class="panel-title">
         <span>🌐 多机算力集群 Mesh 与代码指纹对账</span>
         <span style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-          <span id="mesh-fp-badge" class="badge badge-muted">Git - · SHA -</span>
+          <span id="mesh-fp-badge" class="badge badge-muted">v- · Git - · SHA -</span>
           <span id="mesh-isolation-badge" class="badge">隔离状态检查中...</span>
           <span id="mesh-sync-summary" class="badge">检测中...</span>
         </span>
@@ -590,6 +590,32 @@ function exportStats() {
   a.click();
 }
 
+function parseVerTuple(raw) {
+  const s = String(raw || '').trim();
+  const m = /^(\\d+)\\.(\\d+)\\.(\\d+)$/.exec(s);
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+}
+function cmpVerTuple(a, b) {
+  for (let i = 0; i < 3; i++) {
+    if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
+  }
+  return 0;
+}
+function evalPeerSyncClient(local, p) {
+  if (!p.online) return 'offline';
+  if (local.pending_restart || p.pending_restart) return 'pending_restart';
+  const pTup = parseVerTuple(p.version);
+  if (!pTup) return 'legacy';
+  const lTup = parseVerTuple(local.version);
+  const pSha = (p.core_sha256 && p.core_sha256 !== '-') ? String(p.core_sha256) : '';
+  const lSha = (local.core_sha256 && local.core_sha256 !== '-') ? String(local.core_sha256) : '';
+  if (!lTup) return (pSha && pSha === lSha) ? 'synced' : 'drift';
+  const cmp = cmpVerTuple(pTup, lTup);
+  if (cmp < 0) return 'behind';
+  if (cmp > 0) return 'ahead';
+  return (!pSha || pSha !== lSha) ? 'sha_mismatch' : 'synced';
+}
+
 function renderMesh(mesh, meta) {
   const grid = document.getElementById('mesh-grid');
   const sum = document.getElementById('mesh-sync-summary');
@@ -599,11 +625,15 @@ function renderMesh(mesh, meta) {
   if (!mesh || !mesh.local) return;
   const local = mesh.local;
   const peers = mesh.peers || [];
+  const lVer = local.version ? String(local.version) : '';
 
   if (fpBadge) {
     const gTxt = (local.git_commit || '-') + (local.git_dirty ? '*' : '');
     const fam = (meta && meta.model_family) || local.model_family || '-';
-    fpBadge.innerText = `Git ${gTxt} · SHA ${local.core_sha256 || '-'} · ${fam}`;
+    const vTxt = local.pending_restart
+      ? `${lVer ? 'v' + lVer : '未知'} → ⏳待重启${local.disk_version && local.disk_version !== local.version ? ' v' + local.disk_version : ''}`
+      : (lVer ? 'v' + lVer : '-');
+    fpBadge.innerText = `${vTxt} · Git ${gTxt} · SHA ${local.core_sha256 || '-'} · ${fam}`;
   }
 
   const isoBadge = document.getElementById('mesh-isolation-badge');
@@ -618,34 +648,66 @@ function renderMesh(mesh, meta) {
   }
 
   const onlinePeers = peers.filter(p => p.online).length;
+  const peerStatuses = peers.map(p => ({ p, sync: evalPeerSyncClient(local, p) }));
+  const hasPending = Boolean(mesh.has_pending_restart || local.pending_restart || peerStatuses.some(x => x.sync === 'pending_restart'));
+  const hasPeerDrift = Boolean(mesh.has_drift || peerStatuses.some(x => ['drift', 'behind', 'ahead', 'sha_mismatch', 'legacy'].includes(x.sync)));
   const updBtn = document.getElementById('btn-update-gw');
   const updBadge = document.getElementById('update-new-badge');
-  const hasPeerDrift = Boolean(mesh.has_drift);
   if (updBtn && updBadge) {
     updBtn.classList.toggle('has-update', hasPeerDrift);
     updBadge.style.display = hasPeerDrift ? 'inline-block' : 'none';
   }
-  if (mesh.has_drift) {
+  if (hasPending) {
     sum.className = 'badge badge-warn';
-    sum.innerText = '⚠️ 检测到版本漂移';
+    sum.innerText = '⏳ 待重启生效';
     hDot.className = 'dot dot-yellow';
-    hTxt.innerText = `Mesh: 漂移 (${onlinePeers}/${peers.length})`;
+    hTxt.innerText = 'Mesh: 待重启';
+  } else if (hasPeerDrift) {
+    sum.className = 'badge badge-warn';
+    sum.innerText = '⚠️ 检测到版本差异';
+    hDot.className = 'dot dot-yellow';
+    hTxt.innerText = `Mesh: 差异 (${onlinePeers}/${peers.length})`;
   } else {
     sum.className = 'badge badge-ok';
-    sum.innerText = peers.length ? `✅ 代码同步 (${onlinePeers}/${peers.length} 在线)` : '✅ 单机模式';
+    sum.innerText = peers.length
+      ? `✅ 已同步 ${lVer ? 'v' + lVer + ' ' : ''}(${onlinePeers}/${peers.length} 在线)`
+      : `✅ 单机模式${lVer ? ' v' + lVer : ''}`;
     hDot.className = 'dot dot-green';
     hTxt.innerText = peers.length ? `Mesh: ${onlinePeers}/${peers.length} 同步` : 'Mesh: 单机';
   }
 
-  function card(n, isLocal) {
+  function syncBadgeHtml(syncCode, p) {
+    const pVer = p.version ? String(p.version) : '';
+    if (syncCode === 'synced') return `<span class="badge badge-ok">✅ 已同步${lVer ? ' v' + esc(lVer) : ''}</span>`;
+    if (syncCode === 'pending_restart') return '<span class="badge badge-warn">⏳ 待重启生效</span>';
+    if (syncCode === 'behind') return `<span class="badge badge-warn">⬇️ 落后 (v${esc(pVer)} &lt; v${esc(lVer)})</span>`;
+    if (syncCode === 'ahead') return `<span class="badge badge-warn">⬆️ 领先 (v${esc(pVer)} &gt; v${esc(lVer)})</span>`;
+    if (syncCode === 'sha_mismatch') return '<span class="badge badge-warn">⚠️ 同版不同SHA</span>';
+    if (syncCode === 'legacy') return `<span class="badge badge-warn">⬇️ 旧节点(需更新${lVer ? '至 v' + esc(lVer) : ''})</span>`;
+    if (syncCode === 'drift') return '<span class="badge badge-warn">⚠️ 版本漂移</span>';
+    return '<span class="badge badge-err">离线 / 熔断</span>';
+  }
+
+  function verLabelHtml(n) {
+    const v = n.version ? `v${esc(n.version)}` : '';
+    const dv = n.disk_version ? `v${esc(n.disk_version)}` : '';
+    if (n.pending_restart) {
+      if (v && dv && dv !== v) return `${v} → <span style="color:#facc15;">⏳待重启 ${dv}</span>`;
+      if (v) return `${v} → <span style="color:#facc15;">⏳待重启</span>`;
+      return '<span style="color:#facc15;">⏳待重启</span>';
+    }
+    return v || '旧节点';
+  }
+
+  function card(n, isLocal, syncCode) {
     const syncTag = isLocal
-      ? `<span class="badge">本机 · ${esc(n.node_role)}</span>`
-      : (n.code_sync === 'synced'
-          ? '<span class="badge badge-ok">✅ 代码同步</span>'
-          : (n.code_sync === 'drift'
-              ? '<span class="badge badge-warn">⚠️ 版本漂移</span>'
-              : '<span class="badge badge-err">离线 / 熔断</span>'));
-    const cls = isLocal ? 'mesh-card local' : (n.code_sync === 'drift' ? 'mesh-card drift' : (n.online ? 'mesh-card' : 'mesh-card offline'));
+      ? (n.pending_restart
+          ? `<span class="badge badge-warn">⏳ 本机待重启 · ${esc(n.node_role)}</span>`
+          : `<span class="badge">本机 · ${esc(n.node_role)}</span>`)
+      : syncBadgeHtml(syncCode, n);
+    const cls = isLocal
+      ? (n.pending_restart ? 'mesh-card local drift' : 'mesh-card local')
+      : (syncCode === 'synced' ? 'mesh-card' : (n.online ? 'mesh-card drift' : 'mesh-card offline'));
     const state = n.backend_online ? (n.is_idle ? '🟢 空闲待命' : '🟠 推理忙碌') : '🔴 引擎离线';
     const vram = n.vram_total_mb > 0 ? `${(n.vram_used_mb/1024).toFixed(1)}/${(n.vram_total_mb/1024).toFixed(1)}GB` : 'N/A';
     const brInfo = !isLocal && n.breaker ? ` · 熔断:${esc(n.breaker.state)}` : '';
@@ -660,12 +722,12 @@ function renderMesh(mesh, meta) {
       <div class="mesh-kv">模型: <span style="color:#fff;">${esc(n.local_model_id || '-')}</span> (${esc(n.model_family || '-')})</div>
       <div class="mesh-kv">上下文: ${fmtCtx(n.slot_ctx)} / 红线 ${fmtCtx(n.guard_redline)} · 视觉: ${n.vision_enabled ? 'ON' : 'OFF'}</div>
       <div class="mesh-kv">VRAM: ${vram} · Decode: <strong style="color:${isLocal ? '#00ff9d' : '#e2e8f0'};">${decTxt}</strong></div>
-      <div class="mesh-kv">Git: <code>${esc(n.git_commit || '-')}</code>${dirtyTag} · SHA: <code>${esc(n.core_sha256 || '-')}</code></div>
+      <div class="mesh-kv">${verLabelHtml(n)} · Git: <code>${esc(n.git_commit || '-')}</code>${dirtyTag} · SHA: <code>${esc(n.core_sha256 || '-')}</code></div>
     </div>`;
   }
 
-  let html = card(local, true);
-  peers.forEach(p => { html += card(p, false); });
+  let html = card(local, true, 'local');
+  peerStatuses.forEach(({ p, sync }) => { html += card(p, false, sync); });
   grid.innerHTML = html;
 }
 

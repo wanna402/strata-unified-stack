@@ -38,6 +38,7 @@ __pycache__/
 /tools/*
 !/tools/check_config.py
 !/tools/sync_node.py
+!/tools/bump_version.py
 /AB_*.md
 /MERGE_*.md
 /STRATA_*.md

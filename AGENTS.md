@@ -14,12 +14,18 @@
 ## 2. 严禁触碰的本地资产
 - 绝对禁止修改、删除或向 Git 提交：`models/`、`<external-models>/`、`q4-lite/`、`control/`、`engine/`、`config/*.local.json`、`config/node.patch.json`、`runtime/`、`logs/`、`backups/`。
 
-## 3. 代码指纹与版本回报义务
+## 3. 版本号体系、代码指纹与版本回报义务
+- 仓库根目录 `VERSION` 为三段式版本号单一真相源（纯文本 `X.Y.Z`、LF 无 BOM），规则固定为 `主.模型.小修`（`Major.Minor.Patch`）：
+  - **Major（第 1 位）**：架构级重构、核心协议/调度重写、重大不兼容升级（升位后第 2、3 位归 0）；
+  - **Minor（第 2 位）**：`model_profiles.json` 新增模型卡/家族或新引擎适配（升位后第 3 位归 0）；
+  - **Patch（第 3 位）**：Bug 修复、参数/测速/日志/监控小修（直接 +1）。
+- **硬性工作流规范**：此后任何涉及仓库跟踪核心代码（`gateway.py`、`dashboard.py`、`launcher.py`、`cluster_mesh.py`、`stop_services.py`、`model_profiles.json` 等）的提交，**提交前必须按三位规则运行 `python tools/bump_version.py major|minor|patch [--note "简述"]` 推进 `VERSION`**，严禁同版本号提交核心代码改动。
 - 任何维护或同步任务完成后，必须在最终回复中明确回报：
-  1. `git rev-parse --short HEAD`
-  2. `git status --short`
-  3. 核心联合指纹 `core_sha256`（可通过 `python tools/check_config.py` 输出查看）
-- `dashboard.py` 中的「🌐 多机算力集群 Mesh」卡片会实时比对本机与所有 `peers` 的 `core_sha256`：一致亮绿灯「代码同步」，不一致亮黄灯「版本漂移」。
+  1. `VERSION`（以及运行态/磁盘态 `pending_restart`）
+  2. `git rev-parse --short HEAD`
+  3. `git status --short`
+  4. 核心联合指纹 `core_sha256`（可通过 `python tools/check_config.py` 输出查看）
+- `dashboard.py` 中的「🌐 多机算力集群 Mesh」卡片会结合双方 `version`、`core_sha256` 与 `pending_restart` 判定同步状态：同版同 SHA 且均无待重启才亮绿灯「✅ 已同步 vX.Y.Z」，任一方待重启标黄「⏳ 待重启生效」，落后/领先/同版不同SHA/旧节点均明确区分。
 
 ## 4. 零重依赖与换行规范
 - 核心代码仅使用 Python 标准库；`pystray`、`PIL`、`psutil` 仅作可选增强，缺失时必须优雅降级。

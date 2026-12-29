@@ -5,6 +5,7 @@ import json
 import os
 import secrets
 import shutil
+import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -67,6 +68,64 @@ def init_cluster_credentials(base_dir=ROOT, force=False):
     return 0
 
 
+def check_version_file(base_dir=ROOT):
+    """校验 VERSION 存在、无 BOM、LF 换行且匹配 X.Y.Z。返回 (version, errors)。"""
+    path = os.path.join(base_dir, "VERSION")
+    errs = []
+    if not os.path.isfile(path):
+        return "", ["缺少 VERSION 文件"]
+    with open(path, "rb") as f:
+        raw = f.read()
+    has_bom = raw.startswith(b"\xef\xbb\xbf")
+    if has_bom:
+        errs.append("VERSION 禁止包含 UTF-8 BOM")
+    if b"\r" in raw:
+        errs.append("VERSION 必须使用 LF 换行")
+    try:
+        ver = raw.decode("utf-8-sig" if has_bom else "utf-8").strip()
+    except UnicodeDecodeError:
+        return "", errs + ["VERSION 不是合法 UTF-8 文本"]
+    if not cm.VERSION_RE.match(ver):
+        errs.append(f"非法 VERSION 格式: {ver!r}（需匹配 X.Y.Z）")
+    return ver, errs
+
+
+def check_version_bump_warning(base_dir=ROOT, disk_version=None):
+    """工作区有未提交的核心文件改动且 VERSION 与 HEAD 一致时返回非阻断 warning。"""
+    ver = (disk_version if disk_version is not None else cm.read_version(base_dir)).strip()
+    if not ver:
+        return None
+    try:
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        st = subprocess.run(
+            ["git", "status", "--porcelain", "--", *cm.CORE_FINGERPRINT_FILES],
+            cwd=base_dir, capture_output=True, text=True, timeout=3.0, creationflags=flags,
+        )
+        if st.returncode != 0 or not st.stdout.strip():
+            return None
+        changed = []
+        for line in st.stdout.splitlines():
+            if len(line) > 3:
+                rel = line[3:].strip().strip('"')
+                if rel and rel not in changed:
+                    changed.append(rel)
+        hv = subprocess.run(
+            ["git", "show", "HEAD:VERSION"],
+            cwd=base_dir, capture_output=True, text=True, timeout=3.0, creationflags=flags,
+        )
+        if hv.returncode != 0:
+            return None
+        head_ver = hv.stdout.strip()
+        if head_ver and head_ver == ver:
+            return (
+                f"检测到未提交的核心文件改动（{', '.join(changed)}），"
+                f"但 VERSION 仍与 HEAD 一致（{ver}）；提交前请运行 python tools/bump_version.py major|minor|patch"
+            )
+    except Exception:
+        return None
+    return None
+
+
 def main():
     ap = argparse.ArgumentParser(description="Strata 配置校验与集群隔离初始化工具")
     ap.add_argument("--init-cluster", action="store_true", help="生成强随机 cluster_id 与 cluster_secret 写入 config/node.local.json")
@@ -88,6 +147,12 @@ def main():
     git_c, git_d = cm.get_git_info(ROOT, force=True)
 
     errors = []
+    warnings = list(meta.get("warnings") or [])
+    version_str, ver_errs = check_version_file(ROOT)
+    errors.extend(ver_errs)
+    bump_warn = check_version_bump_warning(ROOT, disk_version=version_str)
+    if bump_warn:
+        warnings.append(bump_warn)
     if not cfg.get("node_id"):
         errors.append("缺少 node_id")
     if cfg.get("node_role") not in ("maintainer", "follower"):
@@ -123,11 +188,12 @@ def main():
         "node_id": cfg.get("node_id"),
         "display_name": cfg.get("display_name"),
         "node_role": cfg.get("node_role"),
+        "version": version_str,
         "git_commit": git_c,
         "git_dirty": git_d,
         "core_sha256": sha,
         "sources": meta.get("sources"),
-        "warnings": meta.get("warnings"),
+        "warnings": warnings,
         "network": {"listen": f"{net.get('listen_host')}:{net.get('listen_port')}", "backend": f"{net.get('backend_host')}:{net.get('backend_port')}", "backend_timeout_s": net.get("backend_timeout_s")},
         "model": {"name": mdl.get("name"), "local_model_id": mdl.get("local_model_id"), "family": meta.get("model_family"), "max_context": mdl.get("max_context"), "capability_tags": meta.get("capability_tags")},
         "profile_policy": {"preserve_thinking": profile.get("preserve_thinking"), "effort_levels": profile.get("effort_levels"), "agent_tool": (profile.get("auto_spec") or {}).get("agent_tool")},

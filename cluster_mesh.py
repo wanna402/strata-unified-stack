@@ -354,6 +354,65 @@ def calc_context_guard_thresholds(slot_cap, pruning_cfg=None, is_responses=False
     return guard_safe, target_safe
 
 
+VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
+
+
+def parse_version_tuple(raw):
+    """解析纯文本三段式版本号 X.Y.Z 为 (major, minor, patch) 元组，非法返回 None。"""
+    s = str(raw or "").strip()
+    if not VERSION_RE.match(s):
+        return None
+    parts = s.split(".")
+    return (int(parts[0]), int(parts[1]), int(parts[2]))
+
+
+def read_version(base_dir=BASE_DIR):
+    """读取根目录 VERSION（严格 UTF-8 无 BOM、匹配 X.Y.Z），缺失或非法返回空串。"""
+    path = os.path.join(base_dir, "VERSION")
+    if not os.path.isfile(path):
+        return ""
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+        if raw.startswith(b"\xef\xbb\xbf"):
+            return ""
+        val = raw.decode("utf-8").strip()
+        return val if VERSION_RE.match(val) else ""
+    except Exception:
+        return ""
+
+
+def evaluate_peer_sync(
+    local_version="",
+    local_sha="",
+    local_pending=False,
+    peer_online=False,
+    peer_version="",
+    peer_sha="",
+    peer_pending=False,
+):
+    """比较双机版本号元组、运行态 SHA 与待重启标记，返回同步状态码。"""
+    if not peer_online:
+        return "offline"
+    if local_pending or peer_pending:
+        return "pending_restart"
+    p_tup = parse_version_tuple(peer_version)
+    if p_tup is None:
+        return "legacy"
+    l_tup = parse_version_tuple(local_version)
+    p_sha = str(peer_sha or "").strip()
+    l_sha = str(local_sha or "").strip()
+    if l_tup is None:
+        return "synced" if (p_sha and p_sha == l_sha) else "drift"
+    if p_tup < l_tup:
+        return "behind"
+    if p_tup > l_tup:
+        return "ahead"
+    if not p_sha or p_sha != l_sha:
+        return "sha_mismatch"
+    return "synced"
+
+
 def compute_core_sha256(base_dir=BASE_DIR, files=CORE_FINGERPRINT_FILES):
     """计算核心文件联合 SHA-256（前 12 位），统一 LF 换行确保跨平台完全一致。"""
     h = hashlib.sha256()
@@ -537,8 +596,25 @@ class ClusterMesh:
             self._peers.append(p)
 
         self.core_sha256 = compute_core_sha256(self.base_dir)
+        self.running_core_sha256 = self.core_sha256
+        self.running_version = read_version(self.base_dir)
         self._stop = threading.Event()
         self._thread = None
+
+    def get_version_state(self):
+        """冻结运行态与实时磁盘态版本/指纹对比，识别待重启生效状态。"""
+        disk_ver = read_version(self.base_dir)
+        disk_sha = compute_core_sha256(self.base_dir)
+        pending = (self.running_version != disk_ver) or (self.running_core_sha256 != disk_sha)
+        return {
+            "version": self.running_version,
+            "running_version": self.running_version,
+            "disk_version": disk_ver,
+            "core_sha256": self.running_core_sha256,
+            "running_core_sha256": self.running_core_sha256,
+            "disk_core_sha256": disk_sha,
+            "pending_restart": pending,
+        }
 
     def build_outbound_headers(self, peer=None):
         """生成跨机探活与反代必须携带的集群隔离请求头（支持 peer 单独覆写暗号）。"""
@@ -661,17 +737,29 @@ class ClusterMesh:
                     return True
         return False
 
-    def _peer_view(self, p, now):
+    def _peer_view(self, p, now, local_version=None, local_sha=None, local_pending=False):
         st = p.get("_status") or {}
         br = p["_breaker"].snapshot(now=now)
-        p_sha = str(st.get("core_sha256") or "")
+        p_sha = str(st.get("core_sha256") or "").strip()
+        p_disk_sha = str(st.get("disk_core_sha256") or p_sha).strip()
+        p_ver = str(st.get("version") or "").strip()
+        p_disk_ver = str(st.get("disk_version") or p_ver).strip()
+        p_pending = bool(st.get("pending_restart", False)) or (
+            ("disk_version" in st and p_disk_ver != p_ver)
+            or ("disk_core_sha256" in st and p_disk_sha != p_sha)
+        )
         online = bool(p.get("_online")) and br["state"] != "Open"
-        if not online:
-            code_sync = "offline"
-        elif p_sha and p_sha == self.core_sha256:
-            code_sync = "synced"
-        else:
-            code_sync = "drift"
+        l_ver = self.running_version if local_version is None else local_version
+        l_sha = self.running_core_sha256 if local_sha is None else local_sha
+        code_sync = evaluate_peer_sync(
+            local_version=l_ver,
+            local_sha=l_sha,
+            local_pending=bool(local_pending),
+            peer_online=online,
+            peer_version=p_ver,
+            peer_sha=p_sha,
+            peer_pending=p_pending,
+        )
         return {
             "node_id": p["node_id"],
             "display_name": st.get("display_name") or p["display_name"],
@@ -696,7 +784,11 @@ class ClusterMesh:
             "vram_used_mb": int(st.get("vram_used_mb") or 0),
             "vram_total_mb": int(st.get("vram_total_mb") or 0),
             "git_commit": str(st.get("git_commit") or "-"),
+            "version": p_ver,
+            "disk_version": p_disk_ver,
             "core_sha256": p_sha or "-",
+            "disk_core_sha256": p_disk_sha or "-",
+            "pending_restart": p_pending,
             "git_dirty": bool(st.get("git_dirty", False)),
             "code_sync": code_sync,
             "breaker": br,
@@ -821,6 +913,7 @@ class ClusterMesh:
         eng_cfg = self.node_cfg.get("engine") or {}
         gpu = gpu_status or {}
         git_commit, git_dirty = get_git_info(self.base_dir)
+        vs = self.get_version_state()
         vision_en = bool((eng_cfg.get("vision") or {}).get("enabled", False)) or ("--mmproj" in [str(x) for x in (eng_cfg.get("args") or [])])
         eff_ctx = int(slot_ctx or model_cfg.get("max_context") or 0)
         eff_redline = int(guard_redline or calc_context_guard_thresholds(eff_ctx, (self.node_cfg.get("gateway") or {}).get("pruning"))[0])
@@ -846,21 +939,31 @@ class ClusterMesh:
             "vram_used_mb": int(gpu.get("vram_used_mb") or 0),
             "vram_total_mb": int(gpu.get("vram_total_mb") or 0),
             "git_commit": git_commit,
-            "core_sha256": self.core_sha256,
+            "version": vs["running_version"],
+            "disk_version": vs["disk_version"],
+            "core_sha256": vs["running_core_sha256"],
+            "disk_core_sha256": vs["disk_core_sha256"],
+            "pending_restart": vs["pending_restart"],
             "git_dirty": bool(git_dirty),
         }
 
     def build_mesh_snapshot(self, local_status):
         now = time.monotonic()
+        vs = self.get_version_state()
+        ls = local_status if isinstance(local_status, dict) else {}
+        local_ver = str(ls.get("version") if "version" in ls else vs["running_version"] or "")
+        local_sha = str(ls.get("core_sha256") if "core_sha256" in ls else vs["running_core_sha256"] or "")
+        local_pending = bool(ls.get("pending_restart") if "pending_restart" in ls else vs["pending_restart"])
         with self._lock:
             peers_out = []
             for p in self._peers:
-                v = self._peer_view(p, now)
+                v = self._peer_view(p, now, local_version=local_ver, local_sha=local_sha, local_pending=local_pending)
                 v.pop("api_key", None)
                 v.pop("cluster_secret", None)
                 peers_out.append(v)
-        all_synced = all(p["code_sync"] in ("synced", "offline") for p in peers_out)
-        has_drift = any(p["code_sync"] == "drift" for p in peers_out)
+        has_pending_restart = local_pending or any(bool(p.get("pending_restart")) for p in peers_out if p.get("online"))
+        has_drift = any(p["code_sync"] in ("drift", "behind", "ahead", "sha_mismatch", "legacy") for p in peers_out)
+        all_synced = (not has_pending_restart) and all(p["code_sync"] in ("synced", "offline") for p in peers_out)
         return {
             "enabled": self.enabled,
             "cluster_configured": self.mesh_configured,
@@ -871,6 +974,7 @@ class ClusterMesh:
             "affinity_hot_tokens": self.affinity_hot_tokens,
             "all_synced": all_synced,
             "has_drift": has_drift,
+            "has_pending_restart": has_pending_restart,
             "local": local_status,
             "peers": peers_out,
         }
