@@ -881,6 +881,8 @@ def build_engine_config(node_cfg, ctx_override=0):
         "aliases": list(mdl.get("aliases") or []),
         "open_browser": bool(eng.get("open_browser", False)),
     }
+    if eng.get("answer_room") is not None:
+        cfg["answer_room"] = bool(eng["answer_room"])
     vis = eng.get("vision") or {}
     if vis.get("enabled") and vis.get("exe") and os.path.isfile(_resolve_path(vis["exe"])):
         cfg["vision"] = {

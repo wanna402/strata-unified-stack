@@ -1349,12 +1349,16 @@ class ConcurrencyQueue:
             with self._lock:
                 return dict(self._cached_metrics)
 
-    def fetch_request_timings(self, t_up=0.0, expect_prompt=0, expect_output=0):
-        """抓取本轮刚完成请求的引擎侧精确计时（兼容 strata-glimmer / q4-lite / basalt），避免重复记账。"""
+    def fetch_request_timings(self, t_up=0.0, expect_prompt=0, expect_output=0, expect_cached=0, has_images=False):
+        """抓取本轮刚完成请求的引擎侧精确计时（兼容 strata-glimmer 多图 reused > prompt_tokens / q4-lite / basalt），避免重复记账。"""
         def _close(a, b):
             if b <= 0 or a <= 0:
                 return True
             return abs(int(a) - int(b)) <= max(4, int(b * 0.08))
+
+        exp_p = max(0, int(expect_prompt or 0))
+        exp_c = max(0, int(expect_cached or 0))
+        exp_o = max(0, int(expect_output or 0))
 
         try:
             m = self._get_json("/metrics", timeout=0.45)
@@ -1377,7 +1381,17 @@ class ConcurrencyQueue:
                     pt = int(r.get("prompt_tokens") or 0)
                     reused = int(r.get("reused") or 0)
                     out_t = int(r.get("output_tokens") or r.get("engine_generated") or 0)
-                    if not (_close(pt, expect_prompt) and _close(out_t, expect_output)):
+                    if not _close(out_t, exp_o):
+                        continue
+                    # strata-glimmer /metrics.requests[].prompt_tokens 漏算展开图片 token：仅在 reused > pt 或明确含图且 exp_p > pt 时放宽 pt 8% 校验
+                    img_mismatch = (reused > pt) or (bool(has_images) and exp_p > pt > 0)
+                    if img_mismatch:
+                        if exp_c > 0 or reused > 0:
+                            if not _close(reused, exp_c):
+                                continue
+                        elif exp_p > 0 and pt < int(exp_p * 0.5):
+                            continue
+                    elif not _close(pt, exp_p):
                         continue
                     if rid:
                         with self._lock:
@@ -1386,7 +1400,8 @@ class ConcurrencyQueue:
                             while len(self._seen_req_ids) > 200:
                                 old_id = self._seen_req_ids.pop(0)
                                 self._seen_req_id_set.discard(old_id)
-                    p_eval = max(0, pt - reused)
+                    eff_pt = max(exp_p, pt, reused)
+                    p_eval = max(0, eff_pt - reused)
                     p_ms = float(r.get("prompt_ms") or 0.0)
                     d_ms = float(r.get("decode_ms") or 0.0)
                     if p_ms > 0 or d_ms > 0:
@@ -1397,7 +1412,7 @@ class ConcurrencyQueue:
                             "eval_tokens": out_t,
                             "decode_ms": d_ms,
                             "cached_tokens": reused,
-                            "prompt_tokens": pt,
+                            "prompt_tokens": eff_pt,
                         }
         except Exception:
             pass
@@ -1412,7 +1427,7 @@ class ConcurrencyQueue:
                     p_n = int(lt.get("prompt_n") or 0)
                     c_n = int(lt.get("cache_n") or 0)
                     o_n = int(lt.get("predicted_n") or 0)
-                    if _close(p_n + c_n, expect_prompt) and _close(o_n, expect_output):
+                    if _close(p_n + c_n, exp_p) and _close(o_n, exp_o):
                         with self._lock:
                             self._last_timings_at = at
                         p_ms = float(lt.get("prompt_ms") or 0.0)
@@ -2077,16 +2092,18 @@ class DifficultyEngine:
         ef, bg, *_ = self._get_spec(label)
         return label, ef, bg, score, "+".join(reasons) or "常规文本"
 
-    def apply(self, body, task_header="", requested_model="", key_name="", sid="-"):
+    def apply(self, body, task_header="", requested_model="", key_name="", sid="-", proto=""):
         if not isinstance(body, dict):
             return "chat", {"sid": sid, "effort": None, "sticky": False, "client_tiny_cap": False}
         raw_msgs = body.get("messages") or []
         is_responses_input = (not raw_msgs) and bool(body.get("input"))
+        eff_proto = str(proto or ("responses" if is_responses_input else "chat")).strip().lower()
         msgs = _responses_input_to_messages(body.get("input")) if is_responses_input else raw_msgs
         req_low = str(requested_model or "").strip().lower()
         meta = {
-            "sid": sid, "sticky": False, "effort": None, "score": None, "reason": "",
+            "sid": sid, "sticky": False, "effort": None, "effort_field": "", "score": None, "reason": "",
             "output_budget": None, "client_tiny_cap": False, "virtual_profile": None,
+            "no_thinking_budget": False, "budget_stripped": False,
         }
 
         # 虚拟档位预设（叠加模型画像的 virtual_overrides）
@@ -2122,6 +2139,7 @@ class DifficultyEngine:
 
         forced_thinking = bool(self.profile.get("forced_thinking"))
         no_thinking_budget = bool(self.profile.get("disable_thinking_budget") or forced_thinking)
+        meta["no_thinking_budget"] = no_thinking_budget
         lock_effort = bool(self.profile.get("lock_session_effort"))
         default_effort = str(self.profile.get("default_reasoning_effort") or "").strip().lower() or "high"
         sampling_cfg = self.profile.get("sampling") if isinstance(self.profile.get("sampling"), dict) else {}
@@ -2131,16 +2149,21 @@ class DifficultyEngine:
         if not isinstance(ctk, dict):
             ctk = {}
         anth_th = body.get("thinking") if isinstance(body.get("thinking"), dict) else None
+        anth_oc = body.get("output_config") if isinstance(body.get("output_config"), dict) else None
+        anth_effort = anth_oc.get("effort") if (anth_oc is not None and anth_oc.get("effort") is not None and str(anth_oc.get("effort")).strip() != "") else None
+        anth_effort_off = (anth_effort is not None and str(anth_effort).strip().lower() in ("none", "off"))
         resp_reasoning = body.get("reasoning") if isinstance(body.get("reasoning"), dict) else None
-        resp_effort = resp_reasoning.get("effort") if (resp_reasoning is not None and resp_reasoning.get("effort") is not None) else None
+        resp_effort = resp_reasoning.get("effort") if (resp_reasoning is not None and resp_reasoning.get("effort") is not None and str(resp_reasoning.get("effort")).strip() != "") else None
         resp_effort_off = (resp_effort is not None and str(resp_effort).strip().lower() in ("none", "off"))
-        has_explicit_effort = (body.get("reasoning_effort") is not None) or (resp_effort is not None)
+        chat_effort = body.get("reasoning_effort") if (body.get("reasoning_effort") is not None and str(body.get("reasoning_effort")).strip() != "") else None
+        has_explicit_effort = (chat_effort is not None) or (resp_effort is not None) or (anth_effort is not None)
         thinking_disabled = (
             inline_mode == "nothink"
             or ctk.get("enable_thinking") is False
             or body.get("enable_thinking") is False
             or (anth_th is not None and anth_th.get("type") == "disabled")
             or resp_effort_off
+            or anth_effort_off
             or (vp_cfg is not None and vp_cfg.get("enable_thinking") is False)
         )
         if forced_thinking:
@@ -2233,7 +2256,74 @@ class DifficultyEngine:
                 "max_tokens": default_mt,
             }
 
-        if body.get("reasoning_effort") is not None and not thinking_disabled:
+        # 按协议原生字段落位 effort，避免 /v1/messages 与 /v1/responses 静默丢弃顶层 reasoning_effort
+        if eff_proto == "anthropic":
+            if anth_effort is not None and not thinking_disabled:
+                norm = cm.normalize_effort_for_profile(anth_effort, self.profile)
+                if not norm and forced_thinking:
+                    norm = default_effort
+                eff_out = norm or str(anth_effort)
+                oc_out = dict(anth_oc) if anth_oc is not None else {}
+                oc_out["effort"] = eff_out
+                body["output_config"] = oc_out
+                self._remember(sid, eff_out, 0)
+                meta["effort"] = eff_out
+                meta["effort_field"] = "output_config.effort"
+            elif not thinking_disabled:
+                ef_val = cm.normalize_effort_for_profile(fields.get("reasoning_effort"), self.profile)
+                if not ef_val and forced_thinking:
+                    ef_val = default_effort
+                if ef_val:
+                    oc_out = dict(anth_oc) if anth_oc is not None else {}
+                    oc_out["effort"] = ef_val
+                    body["output_config"] = oc_out
+                    meta["effort"] = ef_val
+                    meta["effort_field"] = "output_config.effort"
+                if not no_thinking_budget and body.get("reasoning_budget_tokens") is None and fields.get("reasoning_budget_tokens"):
+                    body["reasoning_budget_tokens"] = int(fields["reasoning_budget_tokens"])
+            else:
+                meta["effort"] = str(anth_effort) if anth_effort_off else "off"
+                meta["effort_field"] = "output_config.effort" if anth_effort_off else ""
+            body.pop("reasoning_effort", None)
+        elif eff_proto == "responses":
+            if resp_effort is not None and not thinking_disabled:
+                norm = cm.normalize_effort_for_profile(resp_effort, self.profile)
+                if forced_thinking:
+                    norm = norm or default_effort
+                    r_out = dict(resp_reasoning) if resp_reasoning is not None else {}
+                    r_out["effort"] = norm
+                    body["reasoning"] = r_out
+                    self._remember(sid, norm, 0)
+                    meta["effort"] = norm
+                else:
+                    norm = norm or str(resp_effort)
+                    self._remember(sid, norm, body.get("reasoning_budget_tokens") or 0)
+                    meta["effort"] = str(resp_effort)
+                meta["effort_field"] = "reasoning.effort"
+            elif not thinking_disabled:
+                ef_val = cm.normalize_effort_for_profile(fields.get("reasoning_effort"), self.profile)
+                if not ef_val and forced_thinking:
+                    ef_val = default_effort
+                if ef_val:
+                    r_out = dict(resp_reasoning) if resp_reasoning is not None else {}
+                    r_out["effort"] = ef_val
+                    body["reasoning"] = r_out
+                    meta["effort"] = ef_val
+                    meta["effort_field"] = "reasoning.effort"
+                if not no_thinking_budget and body.get("reasoning_budget_tokens") is None and fields.get("reasoning_budget_tokens"):
+                    body["reasoning_budget_tokens"] = int(fields["reasoning_budget_tokens"])
+            else:
+                meta["effort"] = str(resp_effort) if resp_effort_off else "off"
+                meta["effort_field"] = "reasoning.effort" if resp_effort_off else ""
+            if chat_effort is None:
+                body.pop("reasoning_effort", None)
+            elif not thinking_disabled:
+                norm_c = cm.normalize_effort_for_profile(chat_effort, self.profile)
+                if not norm_c and forced_thinking:
+                    norm_c = default_effort
+                if norm_c:
+                    body["reasoning_effort"] = norm_c
+        elif body.get("reasoning_effort") is not None and not thinking_disabled:
             norm = cm.normalize_effort_for_profile(body["reasoning_effort"], self.profile)
             if not norm and forced_thinking:
                 norm = default_effort
@@ -2243,6 +2333,7 @@ class DifficultyEngine:
                 resp_reasoning["effort"] = cm.normalize_effort_for_profile(resp_effort, self.profile) or default_effort
             self._remember(sid, body["reasoning_effort"], 0 if no_thinking_budget else (body.get("reasoning_budget_tokens") or 0))
             meta["effort"] = body["reasoning_effort"]
+            meta["effort_field"] = "reasoning_effort"
         elif resp_effort is not None and not thinking_disabled:
             norm = cm.normalize_effort_for_profile(resp_effort, self.profile)
             if forced_thinking:
@@ -2255,6 +2346,7 @@ class DifficultyEngine:
                 norm = norm or str(resp_effort)
                 self._remember(sid, norm, body.get("reasoning_budget_tokens") or 0)
                 meta["effort"] = str(resp_effort)
+            meta["effort_field"] = "reasoning.effort"
         elif not thinking_disabled:
             ef_val = cm.normalize_effort_for_profile(fields.get("reasoning_effort"), self.profile)
             if not ef_val and forced_thinking:
@@ -2262,14 +2354,28 @@ class DifficultyEngine:
             if ef_val:
                 body["reasoning_effort"] = ef_val
                 meta["effort"] = ef_val
+                meta["effort_field"] = "reasoning_effort"
             if not no_thinking_budget and body.get("reasoning_budget_tokens") is None and fields.get("reasoning_budget_tokens"):
                 body["reasoning_budget_tokens"] = int(fields["reasoning_budget_tokens"])
         else:
             meta["effort"] = str(resp_effort) if resp_effort_off else "off"
 
         if no_thinking_budget:
-            body.pop("reasoning_budget_tokens", None)
-            body.pop("thinking_budget", None)
+            stripped_bg = False
+            for bk in ("reasoning_budget_tokens", "thinking_budget", "thinking_budget_tokens", "thinking_token_budget"):
+                if bk in body:
+                    body.pop(bk, None)
+                    stripped_bg = True
+            if isinstance(body.get("thinking"), dict):
+                th_out = dict(body["thinking"])
+                if "budget_tokens" in th_out:
+                    th_out.pop("budget_tokens", None)
+                    stripped_bg = True
+                if forced_thinking and th_out.get("type") == "disabled":
+                    th_out["type"] = "enabled"
+                    stripped_bg = True
+                body["thinking"] = th_out
+            meta["budget_stripped"] = stripped_bg
 
         for k in ("temperature", "top_p", "top_k", "min_p", "presence_penalty"):
             if drop_top_k and k == "top_k":
@@ -2323,7 +2429,7 @@ def decouple_thinking_output(body, n_ctx, est_prompt_tok, meta, pruning_cfg=None
     body.pop("max_completion_tokens", None)
 
     think_budget = 0
-    if not thinking_disabled:
+    if not thinking_disabled and not meta.get("no_thinking_budget"):
         if body.get("reasoning_budget_tokens"):
             try:
                 think_budget = max(think_budget, int(body["reasoning_budget_tokens"]))
@@ -2388,6 +2494,27 @@ def _sim_text_loop(a, b):
     return difflib.SequenceMatcher(None, a[-400:], b[-400:]).ratio()
 
 
+def _is_anth_tool_result_only(msg):
+    """判定 Anthropic user 消息是否仅包含 tool_result 块（无其他非注入文本）。"""
+    if not isinstance(msg, dict) or msg.get("role") != "user":
+        return False
+    c = msg.get("content")
+    if not isinstance(c, list) or not c:
+        return False
+    saw_tr = False
+    for b in c:
+        if not isinstance(b, dict):
+            return False
+        bt = b.get("type")
+        if bt == "tool_result":
+            saw_tr = True
+        elif bt == "text" and _is_injected_block(str(b.get("text") or "")):
+            continue
+        else:
+            return False
+    return saw_tr
+
+
 def _collect_tool_runs(msgs, limit=40):
     sigs, names = [], []
     for m in reversed(msgs or []):
@@ -2397,22 +2524,28 @@ def _collect_tool_runs(msgs, limit=40):
         if role in ("tool", "function"):
             continue
         if role == "user":
-            if _is_injected_block(_extract_text(m.get("content"))):
+            if _is_anth_tool_result_only(m) or _is_injected_block(_extract_text(m.get("content"))):
                 continue
             break
         if role == "assistant":
-            tcs = m.get("tool_calls")
-            if not isinstance(tcs, list) or not tcs:
-                break
             out_sig, out_names = [], []
-            for tc in tcs:
-                if not isinstance(tc, dict):
-                    continue
-                fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
-                nm = fn.get("name")
-                out_sig.append([nm, fn.get("arguments")])
-                if nm and nm not in out_names:
-                    out_names.append(nm)
+            tcs = m.get("tool_calls")
+            if isinstance(tcs, list) and tcs:
+                for tc in tcs:
+                    if not isinstance(tc, dict):
+                        continue
+                    fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+                    nm = fn.get("name")
+                    out_sig.append([nm, fn.get("arguments")])
+                    if nm and nm not in out_names:
+                        out_names.append(nm)
+            elif isinstance(m.get("content"), list):
+                for b in m["content"]:
+                    if isinstance(b, dict) and b.get("type") == "tool_use":
+                        nm = b.get("name")
+                        out_sig.append([nm, b.get("input")])
+                        if nm and nm not in out_names:
+                            out_names.append(nm)
             if not out_sig:
                 break
             sigs.append(json.dumps(out_sig, ensure_ascii=False, sort_keys=True))
@@ -2572,6 +2705,8 @@ def apply_responses_sampling(body, profile=None):
         body["top_p"] = (samp.get("top_p") if (samp and samp.get("top_p") is not None) else (0.90 if is_tool_turn else 0.95))
     if body.get("top_k") is None:
         body["top_k"] = (samp.get("top_k") if (samp and samp.get("top_k") is not None) else ((eff_profile or {}).get("sampling_thinking") or {}).get("top_k", 20))
+    if body.get("min_p") is None and samp and samp.get("min_p") is not None:
+        body["min_p"] = samp["min_p"]
     if body.get("presence_penalty") is None and not samp:
         body["presence_penalty"] = 0.3
 
@@ -3240,6 +3375,8 @@ class ContextGuard:
         sys_txt = "\n".join(_extract_text(m.get("content")) for m in msgs if isinstance(m, dict) and m.get("role") in ("system", "developer"))
         if isinstance(payload.get("system"), str):
             sys_txt = (payload["system"] + "\n" + sys_txt).strip()
+        elif isinstance(payload.get("system"), list):
+            sys_txt = (_extract_text(payload["system"]) + "\n" + sys_txt).strip()
         anth_msgs = [
             {"role": "assistant" if m.get("role") == "assistant" else "user", "content": _extract_text(m.get("content"))}
             for m in msgs if isinstance(m, dict) and m.get("role") not in ("system", "developer")
@@ -3279,7 +3416,12 @@ class ContextGuard:
         if not isinstance(msgs, list) or not msgs:
             return payload, False, 0
         guard_safe, target_safe = cm.calc_context_guard_thresholds(slot_cap, self.pruning_cfg, is_responses=is_responses)
-        raw_est = rough_estimate_tokens({"messages": msgs, "tools": payload.get("tools") or []})
+        sys_top = payload.get("system")
+        tools_obj = payload.get("tools") or []
+        est_obj = {"messages": msgs, "tools": tools_obj}
+        if sys_top:
+            est_obj["system"] = sys_top
+        raw_est = rough_estimate_tokens(est_obj)
         with self._lock:
             cur = max(1, int(raw_est * self._ema))
         if cur <= guard_safe:
@@ -3295,39 +3437,72 @@ class ContextGuard:
         else:
             scale = self._ema
 
-        tools_obj = payload.get("tools") or []
         def _est(mlist):
-            return max(1, int(rough_estimate_tokens({"messages": mlist, "tools": tools_obj}) * scale))
+            obj = {"messages": mlist, "tools": tools_obj}
+            if sys_top:
+                obj["system"] = sys_top
+            return max(1, int(rough_estimate_tokens(obj) * scale))
 
         new_msgs = [copy.deepcopy(m) for m in msgs]
-        # 阶段 1：压缩已消费旧工具输出（保留最新 3 条原文，不改消息条数保前缀与配对）
-        t_idx = [i for i, m in enumerate(new_msgs) if isinstance(m, dict) and m.get("role") == "tool"]
-        for i in (t_idx[:-3] if len(t_idx) > 3 else []):
-            txt = _extract_text(new_msgs[i].get("content"))
+        # 阶段 1：压缩已消费旧工具输出（兼容 OpenAI role=tool 与 Anthropic user.content[].tool_result，保留最新 3 条原文）
+        tool_refs = []
+        for i, m in enumerate(new_msgs):
+            if not isinstance(m, dict):
+                continue
+            if m.get("role") == "tool":
+                tool_refs.append((i, None))
+            elif m.get("role") == "user" and isinstance(m.get("content"), list):
+                for j, b in enumerate(m["content"]):
+                    if isinstance(b, dict) and b.get("type") == "tool_result":
+                        tool_refs.append((i, j))
+        for i, j in (tool_refs[:-3] if len(tool_refs) > 3 else []):
+            target_obj = new_msgs[i] if j is None else new_msgs[i]["content"][j]
+            txt = _extract_text(target_obj.get("content"))
             if len(txt) > 600:
-                new_msgs[i]["content"] = f"[tool output omitted by gateway: {len(txt)} chars]"
+                target_obj["content"] = f"[tool output omitted by gateway: {len(txt)} chars]"
         new_tok = _est(new_msgs)
 
-        # 阶段 2：成对原子丢弃并清理孤立 tool_call_id
+        # 阶段 2：成对原子丢弃并清理孤立 tool_call_id / tool_use_id
         if new_tok > target_safe and len(new_msgs) > 4:
             sys_m = [m for m in new_msgs if m.get("role") in ("system", "developer")]
             conv = [m for m in new_msgs if m.get("role") not in ("system", "developer")]
-            anchor = conv[0] if (conv and conv[0].get("role") == "user") else None
+            anchor = conv[0] if (conv and conv[0].get("role") == "user" and not _is_anth_tool_result_only(conv[0])) else None
             rest = conv[1:] if anchor else conv
             while new_tok > target_safe and len(rest) > 2:
                 cut = 1
-                while cut < len(rest) and rest[cut].get("role") != "user":
+                while cut < len(rest) and (rest[cut].get("role") != "user" or _is_anth_tool_result_only(rest[cut])):
                     cut += 1
                 rest = rest[cut:]
                 assembled = list(sys_m) + ([anchor] if anchor else []) + rest
-                valid_ids = {
-                    tc["id"] for m in assembled if m.get("role") == "assistant"
-                    for tc in (m.get("tool_calls") or []) if isinstance(tc, dict) and tc.get("id")
-                }
-                rest = [
-                    m for m in rest
-                    if not (m.get("role") in ("tool", "function") and m.get("tool_call_id") and m.get("tool_call_id") not in valid_ids)
-                ]
+                valid_ids = set()
+                for m in assembled:
+                    if not isinstance(m, dict) or m.get("role") != "assistant":
+                        continue
+                    for tc in (m.get("tool_calls") or []):
+                        if isinstance(tc, dict) and tc.get("id"):
+                            valid_ids.add(tc["id"])
+                    if isinstance(m.get("content"), list):
+                        for b in m["content"]:
+                            if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("id"):
+                                valid_ids.add(b["id"])
+                cleaned_rest = []
+                for m in rest:
+                    if not isinstance(m, dict):
+                        continue
+                    if m.get("role") in ("tool", "function") and m.get("tool_call_id") and m.get("tool_call_id") not in valid_ids:
+                        continue
+                    if m.get("role") == "user" and isinstance(m.get("content"), list):
+                        kept_blocks = [
+                            b for b in m["content"]
+                            if not (isinstance(b, dict) and b.get("type") == "tool_result" and b.get("tool_use_id") and b.get("tool_use_id") not in valid_ids)
+                        ]
+                        if not kept_blocks:
+                            continue
+                        if len(kept_blocks) != len(m["content"]):
+                            m = dict(m)
+                            m["content"] = kept_blocks
+                    cleaned_rest.append(m)
+                rest = cleaned_rest
                 new_msgs = list(sys_m) + ([anchor] if anchor else []) + rest
                 new_tok = _est(new_msgs)
 
@@ -4184,6 +4359,7 @@ class StrataGatewayServer(ExclusiveThreadingHTTPServer):
         if eng is None and allow_backend_poll:
             eng = self.queue.fetch_request_timings(
                 t_up=t_up, expect_prompt=int(p_tok or 0), expect_output=int(c_tok or 0),
+                expect_cached=int(cac_tok or 0), has_images=bool(has_img),
             )
         pre_tok = 0
         pre_sec = 0.0
@@ -4848,9 +5024,14 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 return
 
         # 自适应难度分级 + 思考/输出解耦
+        eff_proto = "chat" if translated_from else proto
+        in_oc_ef = (body.get("output_config") or {}).get("effort") if isinstance(body.get("output_config"), dict) else None
+        in_r_ef = (body.get("reasoning") or {}).get("effort") if isinstance(body.get("reasoning"), dict) else None
+        in_bg = (body.get("thinking") or {}).get("budget_tokens") if isinstance(body.get("thinking"), dict) else body.get("reasoning_budget_tokens")
+        in_samp = (body.get("temperature"), body.get("top_p"), body.get("top_k"), in_oc_ef or in_r_ef or body.get("reasoning_effort"), in_bg)
         task_label, adapt_meta = srv.difficulty.apply(
             body, task_header=self.headers.get("X-Task-Type", ""),
-            requested_model=req_model, key_name=kname, sid=upstream_sid,
+            requested_model=req_model, key_name=kname, sid=upstream_sid, proto=eff_proto,
         )
         prio = resolve_priority(kid, self.headers, req_model, srv.key_manager, srv.profiles_doc.get("virtual_profiles"))
 
@@ -4863,6 +5044,16 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     srv.runtime_stats["guard_triggers"] += 1
                     srv.runtime_stats["guard_saved_tokens"] += guard_saved
             decouple_thinking_output(body, slot_ctx, est_tok, adapt_meta, srv.pruning_cfg, prio=prio)
+
+        LOG.write_line(
+            "gateway",
+            f"[REQ] proto={eff_proto} task={task_label} "
+            f"effort={adapt_meta.get('effort')}({adapt_meta.get('effort_field') or '-'}) "
+            f"sticky={bool(adapt_meta.get('sticky'))} "
+            f"in=({in_samp[0]},{in_samp[1]},{in_samp[2]},ef={in_samp[3]},bg={in_samp[4]}) "
+            f"out=({body.get('temperature')},{body.get('top_p')},{body.get('top_k')},{body.get('min_p')},mt={body.get('max_tokens')}) "
+            f"strip_bg={bool(adapt_meta.get('budget_stripped'))}",
+        )
 
         fp_info, _div = srv.prefix_diag.fingerprint(body, upstream_sid, target_path)
         has_tools = bool(body.get("tools"))
