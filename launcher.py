@@ -20,6 +20,7 @@ import sys
 import threading
 import time
 import unicodedata
+import urllib.error
 import urllib.request
 import webbrowser
 
@@ -969,13 +970,34 @@ class StrataTrayManager:
         self.model_name = str(mdl.get("name") or mdl.get("local_model_id") or "未加载")
         self.status_text = "未运行"
         self.console_visible = True
+        self._gw_online = False
+        self.git_commit = "-"
+        self.core_sha256 = "-"
+        self.git_dirty = False
+        self.sync_state = "unknown"  # synced | drift | dirty | offline | unknown
+        self.sync_label = "同步检测中"
+        self.update_state = "idle"   # idle | running | up_to_date | restarting | error
+        self.update_progress = 0
+        self.update_message = ""
         self._stop_event = threading.Event()
         self._restart_lock = threading.Lock()
+        self._update_lock = threading.Lock()
         self._restarting = False
+        self._updating = False
+        self._last_icon_sig = None
         self.icon = None
         self.available = False
 
-    def _create_icon_image(self, state):
+    def _icon_badge_kind(self):
+        if self._updating or self.update_state in ("running", "restarting"):
+            return "updating"
+        if self.update_state == "error":
+            return "error"
+        if self.sync_state in ("drift", "dirty"):
+            return "pending"
+        return "none"
+
+    def _create_icon_image(self, state, badge="none"):
         from PIL import Image, ImageDraw
         size = 64
         img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
@@ -989,6 +1011,15 @@ class StrataTrayManager:
         d.ellipse([(6, 6), (size - 7, size - 7)], fill=color)
         d.ellipse([(15, 15), (size - 16, size - 16)], fill=(15, 23, 42, 255))
         d.ellipse([(23, 23), (size - 24, size - 24)], fill=(255, 255, 255, 255))
+        badge_colors = {
+            "pending": (250, 204, 21, 255),   # 琥珀黄：待同步 / 本地有未提交改动
+            "updating": (56, 189, 248, 255),  # 极光青：正在更新/重启网关
+            "error": (249, 115, 22, 255),     # 警示橙：上次更新失败
+        }
+        b_col = badge_colors.get(badge)
+        if b_col:
+            d.ellipse([(36, 36), (62, 62)], fill=(15, 23, 42, 255))
+            d.ellipse([(39, 39), (59, 59)], fill=b_col)
         return img
 
     def _find_latest_log(self, candidates, fallback_prefix=""):
@@ -1071,6 +1102,175 @@ class StrataTrayManager:
         t.start()
         return t
 
+    def _post_update_api(self, path, payload, timeout=5.0):
+        data = json.dumps(payload or {}).encode("utf-8")
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.gw_port}{path}",
+            data=data,
+            headers={
+                "Content-Type": "application/json",
+                "X-Strata-Update-Confirm": "1",
+            },
+            method="POST",
+        )
+        try:
+            with _LOCAL_OPENER.open(req, timeout=timeout) as r:
+                return r.status, json.loads(r.read().decode("utf-8", errors="replace"))
+        except urllib.error.HTTPError as e:
+            raw = e.read().decode("utf-8", errors="replace") if e.fp else ""
+            try:
+                return e.code, json.loads(raw)
+            except Exception:
+                return e.code, {"error": {"message": raw or str(e)}}
+
+    def _confirm_busy_update(self, active_n):
+        if sys.platform == "win32" and hasattr(ctypes, "windll"):
+            # MB_YESNO(0x04) | MB_ICONQUESTION(0x20) | MB_TOPMOST(0x40000); IDYES == 6
+            msg = f"当前有 {active_n} 个活跃或排队请求正在处理，确认仍要检查/更新网关吗？"
+            return ctypes.windll.user32.MessageBoxW(0, msg, "Strata 一键更新确认", 0x40024) == 6
+        return False
+
+    def _update_gateway_worker(self):
+        if not self._update_lock.acquire(blocking=False):
+            return
+        self._updating = True
+        self.update_state = "running"
+        self.update_progress = 5
+        self.update_message = "正在提交更新检查..."
+        self._refresh_menu()
+        try:
+            code, d = self._post_update_api("/api/update/start", {"force": False})
+            if code != 200:
+                msg = (d.get("error") or {}).get("message") or f"HTTP {code}"
+                self.update_state = "error"
+                self.update_progress = 0
+                self.update_message = msg
+                self._notify(f"无法启动更新：{msg}")
+                return
+            if d.get("needs_confirm"):
+                n = int(d.get("active_requests") or 1)
+                if not self._confirm_busy_update(n):
+                    self.update_state = "idle"
+                    self.update_progress = 0
+                    self.update_message = ""
+                    self._notify("已取消更新（当前有活跃请求）。")
+                    return
+                code, d = self._post_update_api("/api/update/start", {"force": True})
+                if code != 200:
+                    msg = (d.get("error") or {}).get("message") or f"HTTP {code}"
+                    self.update_state = "error"
+                    self.update_progress = 0
+                    self.update_message = msg
+                    self._notify(f"无法启动更新：{msg}")
+                    return
+
+            restarting = False
+            boot_id = ""
+            old_head = ""
+            new_head = ""
+            deadline = time.monotonic() + 90.0
+            while not self._stop_event.is_set() and time.monotonic() < deadline:
+                ok_u, u = probe_json(f"http://127.0.0.1:{self.gw_port}/api/update/status", timeout=1.0)
+                if not ok_u:
+                    if restarting:
+                        self.update_progress = min(95, self.update_progress + 1)
+                        self.update_message = "网关正在重启切换..."
+                        self._refresh_menu()
+                    self._stop_event.wait(0.5)
+                    continue
+                u_st = str(u.get("state") or "idle")
+                u_msg = str(u.get("message") or "")
+                u_err = str(u.get("error") or "")
+                if restarting:
+                    boot_changed = bool(u.get("boot_id") and boot_id and u.get("boot_id") != boot_id)
+                    head_ready = bool(new_head and u.get("git_commit") == new_head and u_st == "idle")
+                    if boot_changed or head_ready:
+                        self.update_state = "idle"
+                        self.update_progress = 100
+                        self.update_message = ""
+                        self._probe_status(check_update=False)
+                        self._refresh_menu()
+                        self._notify(f"网关更新成功：{old_head or '-'} → {new_head or u.get('git_commit') or '-'}")
+                        return
+                    self.update_progress = min(95, max(self.update_progress + 1, int(u.get("progress") or 88)))
+                    self.update_message = u_msg or "正在重启网关..."
+                    self._refresh_menu()
+                elif u_st == "restarting":
+                    restarting = True
+                    boot_id = str(u.get("boot_id") or "")
+                    old_head = str(u.get("old_head") or "")
+                    new_head = str(u.get("new_head") or "")
+                    deadline = time.monotonic() + 30.0
+                    self.update_state = "restarting"
+                    self.update_progress = max(88, int(u.get("progress") or 88))
+                    self.update_message = u_msg or "校验通过，正在重启网关..."
+                    self._refresh_menu()
+                elif u_st == "up_to_date":
+                    self.update_state = "up_to_date"
+                    self.update_progress = 100
+                    self.update_message = u_msg if "本地领先" in u_msg else ""
+                    self._probe_status(check_update=False)
+                    self._refresh_menu()
+                    self._notify(u_msg or f"当前已是最新（{self.git_commit}）")
+                    return
+                elif u_st == "error":
+                    self.update_state = "error"
+                    self.update_progress = int(u.get("progress") or 0)
+                    self.update_message = f"{u_msg}：{u_err}" if u_err else (u_msg or "更新失败")
+                    self._probe_status(check_update=False)
+                    self._refresh_menu()
+                    self._notify(f"更新失败：{self.update_message[:140]}")
+                    return
+                else:
+                    self.update_state = u_st
+                    self.update_progress = int(u.get("progress") or self.update_progress)
+                    self.update_message = u_msg
+                    self._refresh_menu()
+                self._stop_event.wait(0.5)
+
+            if not self._stop_event.is_set():
+                self.update_state = "error"
+                self.update_message = "等待更新/重启超时，请查看网关日志"
+                self._notify(self.update_message)
+        except Exception as e:
+            self.update_state = "error"
+            self.update_message = str(e)
+            self._notify(f"一键更新失败：{e}")
+        finally:
+            self._updating = False
+            self._probe_status(check_update=False)
+            self._refresh_menu()
+            self._update_lock.release()
+
+    def update_gateway_async(self):
+        """在独立后台线程触发网关一键更新，绝不阻塞托盘 UI。"""
+        if not self._gw_online:
+            self._notify(f"网关 :{self.gw_port} 未在线，无法发起一键更新。")
+            return None
+        t = threading.Thread(target=self._update_gateway_worker, daemon=True, name="tray-update-gw")
+        t.start()
+        return t
+
+    def _version_badge_emoji(self):
+        if self._updating or self.update_state in ("running", "restarting"):
+            return "⏳"
+        if self.update_state == "error":
+            return "🟠"
+        if self.sync_state in ("drift", "dirty"):
+            return "⚠️"
+        if self.sync_state == "synced":
+            return "✅"
+        return "🏷️"
+
+    def _build_tooltip(self):
+        ver = f"{self.git_commit}{'*' if self.git_dirty else ''}"
+        if self._updating or self.update_state in ("running", "restarting"):
+            head = f"Strata ({self.gw_port}) {ver} · 更新中 {self.update_progress}%"
+        else:
+            sync_short = self.sync_label or "检测中"
+            head = f"Strata ({self.gw_port}) {ver} · {sync_short}"
+        return f"{head} | {self.status_text} | {self.model_name}"[:120]
+
     def _build_menu(self):
         from pystray import Menu, MenuItem
 
@@ -1085,6 +1285,9 @@ class StrataTrayManager:
 
         def open_eng_log(_i, _it):
             self._open_path(self._find_latest_engine_log())
+
+        def update_gw(_i, _it):
+            self.update_gateway_async()
 
         def restart_gw(_i, _it):
             self.restart_gateway_async()
@@ -1110,25 +1313,51 @@ class StrataTrayManager:
             os._exit(0)
 
         badge = "🟢" if self.state == "running" else ("🟡" if self.state == "gateway_only" else "🔴")
+        ver_icon = self._version_badge_emoji()
+        ver_txt = f"{self.git_commit}{'*' if self.git_dirty else ''}"
+        sha_txt = f" ({self.core_sha256})" if self.core_sha256 and self.core_sha256 != "-" else ""
+        sync_tail = f" · {self.sync_label}" if self.sync_label else ""
         toggle_label = "🪟 隐藏控制台窗口" if self.console_visible else "🪟 显示控制台窗口"
         profile_tag = str(self.node_cfg.get("_active_profile") or self.model_name)
         items = [
             MenuItem(f"{badge} 状态: {self.status_text}", None, enabled=False),
-            MenuItem(f"📌 模型: {profile_tag}", None, enabled=False),
+            MenuItem(f"{ver_icon} 版本: {ver_txt}{sha_txt}{sync_tail}", None, enabled=False),
         ]
+        if self._updating or self.update_state in ("running", "restarting"):
+            items.append(MenuItem(f"⏳ 进度: {self.update_progress}% {self.update_message[:30]}", None, enabled=False))
+        elif self.update_state == "error" and self.update_message:
+            items.append(MenuItem(f"⚠️ 上次更新: {self.update_message[:38]}", None, enabled=False))
+        elif self.update_message and "本地领先" in self.update_message:
+            items.append(MenuItem(f"⬆️ 提示: {self.update_message[:38]}", None, enabled=False))
+        items.append(MenuItem(f"📌 模型: {profile_tag}", None, enabled=False))
         sidecars = get_enabled_sidecars(self.node_cfg)
         for sc in sidecars:
             sc_ok = _sidecar_alive(sc)
             sc_icon = "🟢" if sc_ok else "🔴"
             items.append(MenuItem(f"🧩 侧挂 {sc['name']} (:{sc['port']}): {sc_icon} {'在线' if sc_ok else '离线'}", None, enabled=False))
+
+        if self._updating or self.update_state in ("running", "restarting"):
+            upd_label = f"⏳ 正在更新网关 ({self.update_progress}%)..."
+            upd_enabled = False
+        elif self.sync_state == "drift":
+            upd_label = "🔄 一键更新网关 (待同步)"
+            upd_enabled = self._gw_online
+        elif self.sync_state == "dirty":
+            upd_label = "🔄 一键更新网关 (本地有改动)"
+            upd_enabled = self._gw_online
+        else:
+            upd_label = "🔄 一键更新网关 (检查更新)"
+            upd_enabled = self._gw_online
+
         items.extend([
             Menu.SEPARATOR,
             MenuItem(f"🌐 打开网关监控大屏 ({self.gw_port})", open_dashboard, default=True),
             MenuItem(f"💬 打开推理引擎对话界面 ({self.eng_port})", open_webui),
             Menu.SEPARATOR,
+            MenuItem(upd_label, update_gw, enabled=upd_enabled),
             MenuItem(f"📊 查看网关日志 ({self.gw_port})", open_gw_log),
             MenuItem(f"📜 查看引擎日志 ({self.eng_port})", open_eng_log),
-            MenuItem(f"🔄 重启 {self.gw_port} 网关", restart_gw),
+            MenuItem(f"🔁 重启 {self.gw_port} 网关", restart_gw),
             MenuItem(toggle_label, toggle_console),
             Menu.SEPARATOR,
             MenuItem("⏹️ 安全停止全部服务并退出", stop_and_exit),
@@ -1139,17 +1368,26 @@ class StrataTrayManager:
         if not self.icon:
             return
         try:
-            self.icon.icon = self._create_icon_image(self.state)
-            self.icon.title = f"Strata ({self.gw_port}): {self.status_text} | {self.model_name}"[:120]
+            sig = (self.state, self._icon_badge_kind())
+            if sig != self._last_icon_sig:
+                self.icon.icon = self._create_icon_image(*sig)
+                self._last_icon_sig = sig
+            self.icon.title = self._build_tooltip()
             self.icon.menu = self._build_menu()
             self.icon.update_menu()
         except Exception:
             pass
 
-    def _probe_status(self):
-        ok_gw, d_gw = probe_json(f"http://127.0.0.1:{self.gw_port}/api/cluster/status", timeout=0.6)
-        if not ok_gw:
-            ok_gw, d_gw = probe_json(f"http://127.0.0.1:{self.gw_port}/health", timeout=0.6)
+    def _probe_status(self, check_update=True):
+        ok_mesh, mesh_d = probe_json(f"http://127.0.0.1:{self.gw_port}/api/cluster/mesh", timeout=0.7)
+        if ok_mesh and isinstance(mesh_d, dict) and isinstance(mesh_d.get("local"), dict):
+            ok_gw = True
+            d_gw = mesh_d["local"]
+        else:
+            mesh_d = None
+            ok_gw, d_gw = probe_json(f"http://127.0.0.1:{self.gw_port}/api/cluster/status", timeout=0.6)
+            if not ok_gw:
+                ok_gw, d_gw = probe_json(f"http://127.0.0.1:{self.gw_port}/health", timeout=0.6)
         ok_eng, d_eng = probe_json(f"http://127.0.0.1:{self.eng_port}/health", timeout=0.6)
 
         if ok_gw and (ok_eng or d_gw.get("backend_online") or d_gw.get("backend_up")):
@@ -1175,13 +1413,86 @@ class StrataTrayManager:
             new_status = "未运行 (服务已停止)"
             new_model = "离线"
 
-        changed = (new_state != self.state or new_status != self.status_text or new_model != self.model_name)
+        if ok_gw:
+            new_commit = str(d_gw.get("git_commit") or "")
+            new_sha = str(d_gw.get("core_sha256") or "")
+            new_dirty = bool(d_gw.get("git_dirty"))
+            if not new_commit:
+                new_commit, local_dirty = cm.get_git_info(BASE_DIR)
+                new_dirty = new_dirty or bool(local_dirty)
+            if not new_sha:
+                new_sha = cm.compute_core_sha256(BASE_DIR)
+        else:
+            new_commit, new_dirty = cm.get_git_info(BASE_DIR)
+            new_sha = cm.compute_core_sha256(BASE_DIR)
+        new_commit = new_commit or "-"
+        new_sha = new_sha or "-"
+
+        if new_dirty:
+            new_sync_state, new_sync_label = "dirty", "本地有未提交改动"
+        elif mesh_d is not None:
+            peers = mesh_d.get("peers") or []
+            online_peers = [p for p in peers if isinstance(p, dict) and p.get("online")]
+            if mesh_d.get("has_drift"):
+                drift_commits = [
+                    str(p.get("git_commit")) for p in peers
+                    if isinstance(p, dict) and p.get("code_sync") == "drift" and p.get("git_commit")
+                ]
+                new_sync_state = "drift"
+                new_sync_label = f"待同步(对端{'/'.join(drift_commits)})" if drift_commits else "待同步"
+            elif peers:
+                new_sync_state, new_sync_label = ("synced", "已同步") if online_peers else ("offline", "对端离线")
+            else:
+                new_sync_state, new_sync_label = "synced", "单机模式"
+        else:
+            new_sync_state, new_sync_label = ("offline", "网关离线") if not ok_gw else ("unknown", "同步检测中")
+
+        new_upd_state, new_upd_prog, new_upd_msg = self.update_state, self.update_progress, self.update_message
+        if check_update and ok_gw and not self._updating:
+            ok_u, u = probe_json(f"http://127.0.0.1:{self.gw_port}/api/update/status", timeout=0.5)
+            if ok_u and isinstance(u, dict):
+                u_st = str(u.get("state") or "idle")
+                u_msg = str(u.get("message") or "")
+                u_err = str(u.get("error") or "")
+                if u_st in ("running", "restarting"):
+                    new_upd_state = u_st
+                    new_upd_prog = int(u.get("progress") or 0)
+                    new_upd_msg = u_msg
+                elif u_st == "error":
+                    new_upd_state = "error"
+                    new_upd_prog = int(u.get("progress") or 0)
+                    new_upd_msg = f"{u_msg}：{u_err}" if u_err else (u_msg or "更新失败")
+                elif u_st == "up_to_date" and "本地领先" in u_msg:
+                    new_upd_state = "up_to_date"
+                    new_upd_prog = 100
+                    new_upd_msg = u_msg
+                else:
+                    new_upd_state, new_upd_prog, new_upd_msg = "idle", 0, ""
+
+        changed = (
+            new_state != self.state
+            or new_status != self.status_text
+            or new_model != self.model_name
+            or ok_gw != self._gw_online
+            or new_commit != self.git_commit
+            or new_sha != self.core_sha256
+            or new_dirty != self.git_dirty
+            or new_sync_state != self.sync_state
+            or new_sync_label != self.sync_label
+            or new_upd_state != self.update_state
+            or new_upd_prog != self.update_progress
+            or new_upd_msg != self.update_message
+        )
         self.state, self.status_text, self.model_name = new_state, new_status, new_model
+        self._gw_online = ok_gw
+        self.git_commit, self.core_sha256, self.git_dirty = new_commit, new_sha, new_dirty
+        self.sync_state, self.sync_label = new_sync_state, new_sync_label
+        self.update_state, self.update_progress, self.update_message = new_upd_state, new_upd_prog, new_upd_msg
         return changed
 
     def _monitor_loop(self):
         while not self._stop_event.is_set():
-            if not self._restarting and self._probe_status():
+            if not self._restarting and not self._updating and self._probe_status():
                 self._refresh_menu()
             self._stop_event.wait(2.5)
 
@@ -1203,10 +1514,12 @@ class StrataTrayManager:
             return "未安装 pystray/PIL（优雅降级为纯控制台模式）"
 
         self._probe_status()
+        sig = (self.state, self._icon_badge_kind())
+        self._last_icon_sig = sig
         self.icon = pystray.Icon(
             "StrataUnifiedTray",
-            self._create_icon_image(self.state),
-            f"Strata 统一网关 (:{self.gw_port})",
+            self._create_icon_image(*sig),
+            self._build_tooltip(),
             menu=self._build_menu(),
         )
         self.available = True
@@ -1215,7 +1528,7 @@ class StrataTrayManager:
             icon.visible = True
             try:
                 icon.notify(
-                    f"网关 :{self.gw_port} 状态托盘已启动（绿=运行中 · 青=待机 · 红=离线），右键打开大屏/日志/重启网关。",
+                    f"网关 :{self.gw_port} 状态托盘已启动（{self.git_commit} · {self.sync_label}），右键可直接查看版本并一键更新。",
                     "Strata 网关监控",
                 )
             except Exception:
@@ -1223,7 +1536,7 @@ class StrataTrayManager:
 
         self.icon.run_detached(setup=_setup)
         threading.Thread(target=self._monitor_loop, daemon=True, name="tray-monitor").start()
-        return "已激活（绿灯=运行中 · 青灯=待机 · 红灯=离线）"
+        return "已激活（绿=运行中 · 青=待机 · 红=离线 · 黄角标=待同步/有改动）"
 
 
 def print_banner(node_cfg, hw, tray_msg, theme_mode=None, force_preview=False):
