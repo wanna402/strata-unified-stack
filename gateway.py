@@ -802,14 +802,29 @@ class BillingTracker:
 
 
 class SpeedTracker:
-    def __init__(self, path=None, flush_s=5.0, keep_days=30):
+    BURST_IDLE_RESET_S = 300.0
+    BURST_MAX_SAMPLES = 20
+    MIN_PREFILL_TOKENS = 64
+    MIN_PREFILL_MS = 50.0
+    MIN_DECODE_TOKENS = 16
+    MIN_DECODE_MS = 100.0
+    MAX_PREFILL_TPS = 25000.0
+    MAX_DECODE_TPS = 800.0
+
+    def __init__(self, path=None, flush_s=5.0, keep_days=30,
+                 burst_idle_s=BURST_IDLE_RESET_S, burst_max_samples=BURST_MAX_SAMPLES):
         self.path = path or os.path.join(RUNTIME_DIR, "speed_stats.json")
         self.flush_s = float(flush_s)
         self.keep_days = int(keep_days)
+        self.burst_idle_s = float(burst_idle_s)
+        self.burst_max_samples = max(1, int(burst_max_samples))
         self._lock = threading.Lock()
         self._dirty = False
         self._last_write = 0.0
         self._data = self._load()
+        if self._sanitize_all_locked():
+            self._dirty = True
+            self._flush_locked(force=True)
         atexit.register(lambda: self.flush(force=True))
 
     def _load(self):
@@ -827,30 +842,150 @@ class SpeedTracker:
     def _empty_bucket():
         return {"samples": 0, "tokens": 0, "sec": 0.0, "max_tps": 0.0, "max_at": "", "last_tps": 0.0}
 
-    def record(self, decode_tps=None, decode_tok=0, decode_sec=0.0, prefill_tps=None, prefill_tok=0, prefill_sec=0.0):
-        day = time.strftime("%Y-%m-%d")
-        hms = time.strftime("%H:%M:%S")
+    @staticmethod
+    def _empty_burst(model=""):
+        return {"model": str(model or ""), "started_ts": 0.0, "last_ts": 0.0, "prefill": [], "decode": []}
+
+    @classmethod
+    def _valid_sample(cls, name, tok, sec):
+        try:
+            tok_i = int(tok or 0)
+            sec_f = float(sec or 0.0)
+        except (TypeError, ValueError):
+            return None
+        if tok_i <= 0 or sec_f <= 0:
+            return None
+        ms = sec_f * 1000.0
+        if name == "prefill":
+            if tok_i < cls.MIN_PREFILL_TOKENS or ms < cls.MIN_PREFILL_MS:
+                return None
+            cap = cls.MAX_PREFILL_TPS
+        else:
+            if tok_i < cls.MIN_DECODE_TOKENS or ms < cls.MIN_DECODE_MS:
+                return None
+            cap = cls.MAX_DECODE_TPS
+        tps = tok_i / sec_f
+        if not (0.0 < tps <= cap):
+            return None
+        return tok_i, round(sec_f, 4), round(tps, 1)
+
+    def _sanitize_all_locked(self):
+        changed = False
+        # 清洗历史日桶中由 0.05s 除零/突发造成的脏峰值（如 1480.0、1420.0、40960.0）
+        for key, day_obj in list(self._data.items()):
+            if not re.match(r"^\d{4}-\d{2}-\d{2}$", str(key)) or not isinstance(day_obj, dict):
+                continue
+            for name, cap in (("decode", self.MAX_DECODE_TPS), ("prefill", self.MAX_PREFILL_TPS)):
+                b = day_obj.get(name)
+                if not isinstance(b, dict):
+                    continue
+                mx = float(b.get("max_tps") or 0.0)
+                if mx > cap:
+                    b["max_tps"] = 0.0
+                    b["max_at"] = ""
+                    changed = True
+                lt = float(b.get("last_tps") or 0.0)
+                if lt > cap:
+                    b["last_tps"] = 0.0
+                    changed = True
+        burst = self._data.get("_burst")
+        if not isinstance(burst, dict):
+            self._data["_burst"] = self._empty_burst()
+            return True
+        clean = self._empty_burst(burst.get("model") or "")
+        latest_ts = 0.0
+        earliest_ts = 0.0
+        for name in ("prefill", "decode"):
+            raw_list = burst.get(name)
+            if not isinstance(raw_list, list):
+                if raw_list is not None:
+                    changed = True
+                continue
+            kept = []
+            for item in raw_list:
+                if not isinstance(item, dict):
+                    changed = True
+                    continue
+                v = self._valid_sample(name, item.get("tokens"), item.get("sec"))
+                if v is None:
+                    changed = True
+                    continue
+                tok_i, sec_f, tps = v
+                ts = float(item.get("ts") or 0.0)
+                hms = str(item.get("hms") or "")
+                kept.append({"ts": round(ts, 3), "hms": hms, "tokens": tok_i, "sec": sec_f, "tps": tps})
+            if len(kept) > self.burst_max_samples:
+                kept = kept[-self.burst_max_samples:]
+                changed = True
+            clean[name] = kept
+            for item in kept:
+                if item["ts"] > 0:
+                    latest_ts = max(latest_ts, item["ts"])
+                    earliest_ts = item["ts"] if earliest_ts <= 0 else min(earliest_ts, item["ts"])
+        if len(clean["prefill"]) != len(burst.get("prefill") or []) or len(clean["decode"]) != len(burst.get("decode") or []):
+            changed = True
+        clean["started_ts"] = round(earliest_ts or float(burst.get("started_ts") or 0.0), 3) if (clean["prefill"] or clean["decode"]) else 0.0
+        clean["last_ts"] = round(latest_ts or float(burst.get("last_ts") or 0.0), 3) if (clean["prefill"] or clean["decode"]) else 0.0
+        if clean != burst:
+            self._data["_burst"] = clean
+            changed = True
+        return changed
+
+    def record(self, decode_tps=None, decode_tok=0, decode_sec=0.0,
+               prefill_tps=None, prefill_tok=0, prefill_sec=0.0,
+               model="", now_ts=None):
+        ts = time.time() if now_ts is None else float(now_ts)
+        lt = time.localtime(ts)
+        day = time.strftime("%Y-%m-%d", lt)
+        hms = time.strftime("%H:%M:%S", lt)
+        valid_pairs = []
+        for name, tok, sec in (
+            ("decode", decode_tok, decode_sec),
+            ("prefill", prefill_tok, prefill_sec),
+        ):
+            v = self._valid_sample(name, tok, sec)
+            if v is not None:
+                valid_pairs.append((name, v[0], v[1], v[2]))
+        if not valid_pairs:
+            return {"recorded": [], "burst_reset": False}
+        eff_model = str(model or "").strip()
+        burst_reset = False
         with self._lock:
             d = self._data.setdefault(day, {"decode": self._empty_bucket(), "prefill": self._empty_bucket()})
-            for name, tps, tok, sec in (
-                ("decode", decode_tps, decode_tok, decode_sec),
-                ("prefill", prefill_tps, prefill_tok, prefill_sec),
-            ):
-                if tps is None or tps <= 0 or tok <= 0 or sec <= 0:
-                    continue
+            burst = self._data.get("_burst")
+            if not isinstance(burst, dict):
+                burst = self._empty_burst(eff_model)
+                self._data["_burst"] = burst
+            prev_model = str(burst.get("model") or "").strip()
+            last_ts = float(burst.get("last_ts") or 0.0)
+            if (eff_model and prev_model and eff_model != prev_model) or (last_ts > 0 and (ts - last_ts) > self.burst_idle_s):
+                burst = self._empty_burst(eff_model or prev_model)
+                self._data["_burst"] = burst
+                burst_reset = True
+            if eff_model:
+                burst["model"] = eff_model
+            if not float(burst.get("started_ts") or 0.0):
+                burst["started_ts"] = round(ts, 3)
+            burst["last_ts"] = round(ts, 3)
+            for name, tok_i, sec_f, tps in valid_pairs:
                 b = d.setdefault(name, self._empty_bucket())
                 b["samples"] = int(b.get("samples") or 0) + 1
-                b["tokens"] = int(b.get("tokens") or 0) + int(tok)
-                b["sec"] = round(float(b.get("sec") or 0.0) + float(sec), 4)
-                b["last_tps"] = round(float(tps), 1)
-                if float(tps) > float(b.get("max_tps") or 0.0):
-                    b["max_tps"] = round(float(tps), 1)
+                b["tokens"] = int(b.get("tokens") or 0) + tok_i
+                b["sec"] = round(float(b.get("sec") or 0.0) + sec_f, 4)
+                b["last_tps"] = tps
+                if tps > float(b.get("max_tps") or 0.0):
+                    b["max_tps"] = tps
                     b["max_at"] = hms
+                blist = burst.setdefault(name, [])
+                blist.append({"ts": round(ts, 3), "hms": hms, "tokens": tok_i, "sec": sec_f, "tps": tps})
+                if len(blist) > self.burst_max_samples:
+                    burst[name] = blist[-self.burst_max_samples:]
             days = sorted(k for k in self._data if re.match(r"^\d{4}-\d{2}-\d{2}$", str(k)))
             for old in days[:-self.keep_days]:
                 self._data.pop(old, None)
             self._dirty = True
             self._flush_locked(force=False)
+        return {"recorded": [p[0] for p in valid_pairs], "burst_reset": burst_reset}
 
     def _flush_locked(self, force=False):
         if not self._dirty:
@@ -869,25 +1004,91 @@ class SpeedTracker:
         with self._lock:
             self._flush_locked(force=force)
 
-    def summary(self, day=None):
-        dkey = day or time.strftime("%Y-%m-%d")
+    @staticmethod
+    def _fmt_bucket(b):
+        if not isinstance(b, dict) or not int(b.get("samples") or 0):
+            return {"avg": None, "max": None, "max_at": "", "last": None, "samples": 0, "tokens": 0, "sec": 0.0}
+        tok = int(b.get("tokens") or 0)
+        sec = float(b.get("sec") or 0.0)
+        avg = round(tok / sec, 1) if sec > 0 else None
+        mx = float(b.get("max_tps") or 0.0)
+        lt = float(b.get("last_tps") or 0.0)
+        return {
+            "avg": avg,
+            "max": round(mx, 1) if mx > 0 else None,
+            "max_at": b.get("max_at", "") if mx > 0 else "",
+            "last": round(lt, 1) if lt > 0 else None,
+            "samples": int(b.get("samples") or 0),
+            "tokens": tok,
+            "sec": round(sec, 4),
+        }
+
+    @staticmethod
+    def _fmt_burst_list(items):
+        if not isinstance(items, list) or not items:
+            return {"avg": None, "max": None, "max_at": "", "last": None, "samples": 0, "tokens": 0, "sec": 0.0}
+        tok = sum(int(x.get("tokens") or 0) for x in items)
+        sec = sum(float(x.get("sec") or 0.0) for x in items)
+        best = max(items, key=lambda x: float(x.get("tps") or 0.0))
+        last = items[-1]
+        return {
+            "avg": round(tok / sec, 1) if sec > 0 else None,
+            "max": round(float(best.get("tps") or 0.0), 1),
+            "max_at": str(best.get("hms") or ""),
+            "last": round(float(last.get("tps") or 0.0), 1),
+            "samples": len(items),
+            "tokens": tok,
+            "sec": round(sec, 4),
+        }
+
+    def summary(self, day=None, model="", now_ts=None):
+        now = time.time() if now_ts is None else float(now_ts)
+        dkey = day or time.strftime("%Y-%m-%d", time.localtime(now))
+        eff_model = str(model or "").strip()
         with self._lock:
             d = copy.deepcopy(self._data.get(dkey) or {})
-        def _fmt(b):
-            if not isinstance(b, dict) or not b.get("samples"):
-                return {"avg": None, "max": None, "max_at": "", "last": None, "samples": 0}
-            avg = round(float(b["tokens"]) / float(b["sec"]), 1) if float(b.get("sec") or 0) > 0 else None
-            return {
-                "avg": avg, "max": round(float(b.get("max_tps") or 0), 1),
-                "max_at": b.get("max_at", ""), "last": round(float(b.get("last_tps") or 0), 1),
-                "samples": int(b.get("samples") or 0),
-            }
-        dec = _fmt(d.get("decode"))
-        pre = _fmt(d.get("prefill"))
+            raw_burst = copy.deepcopy(self._data.get("_burst") or self._empty_burst())
+        b_model = str(raw_burst.get("model") or "").strip()
+        model_mismatch = bool(eff_model and b_model and eff_model != b_model)
+        burst = self._empty_burst(eff_model) if model_mismatch else raw_burst
+        pre = self._fmt_burst_list(burst.get("prefill"))
+        dec = self._fmt_burst_list(burst.get("decode"))
+        t_pre = self._fmt_bucket(d.get("prefill"))
+        t_dec = self._fmt_bucket(d.get("decode"))
+        all_ts = [float(x.get("ts") or 0.0) for x in (burst.get("prefill") or []) + (burst.get("decode") or []) if float(x.get("ts") or 0.0) > 0]
+        started_ts = min(all_ts) if all_ts else 0.0
+        last_ts = max(all_ts) if all_ts else 0.0
+        idle_s = round(max(0.0, now - last_ts), 1) if last_ts > 0 else None
+        span_s = round(max(0.0, last_ts - started_ts), 1) if (started_ts > 0 and last_ts > 0) else 0.0
         return {
             "day": dkey,
-            "decode_avg": dec["avg"], "decode_max": dec["max"], "decode_last": dec["last"], "decode_samples": dec["samples"],
-            "prefill_avg": pre["avg"], "prefill_max": pre["max"], "prefill_last": pre["last"], "prefill_samples": pre["samples"],
+            "model": eff_model or b_model,
+            "window_mode": "burst",
+            "window_timeout_s": int(self.burst_idle_s),
+            "window_max_samples": self.burst_max_samples,
+            "burst_active": bool(last_ts > 0 and (now - last_ts) <= self.burst_idle_s),
+            "burst_idle_s": idle_s,
+            "burst_span_s": span_s,
+            "burst_started_at": time.strftime("%H:%M:%S", time.localtime(started_ts)) if started_ts > 0 else "",
+            "burst_last_at": time.strftime("%H:%M:%S", time.localtime(last_ts)) if last_ts > 0 else "",
+            "decode_avg": dec["avg"], "decode_max": dec["max"], "decode_max_at": dec["max_at"],
+            "decode_last": dec["last"], "decode_samples": dec["samples"],
+            "decode_tokens": dec["tokens"], "decode_sec": dec["sec"],
+            "decode_display_tps": dec["last"] or dec["avg"] or 0.0,
+            "prefill_avg": pre["avg"], "prefill_max": pre["max"], "prefill_max_at": pre["max_at"],
+            "prefill_last": pre["last"], "prefill_samples": pre["samples"],
+            "prefill_tokens": pre["tokens"], "prefill_sec": pre["sec"],
+            "prefill_display_tps": pre["last"] or pre["avg"] or 0.0,
+            "today_decode_avg": t_dec["avg"], "today_decode_max": t_dec["max"],
+            "today_decode_samples": t_dec["samples"], "today_decode_tokens": t_dec["tokens"],
+            "today_prefill_avg": t_pre["avg"], "today_prefill_max": t_pre["max"],
+            "today_prefill_samples": t_pre["samples"], "today_prefill_tokens": t_pre["tokens"],
+            "min_gates": {
+                "prefill_tokens": self.MIN_PREFILL_TOKENS,
+                "prefill_ms": int(self.MIN_PREFILL_MS),
+                "decode_tokens": self.MIN_DECODE_TOKENS,
+                "decode_ms": int(self.MIN_DECODE_MS),
+            },
         }
 
 
@@ -956,6 +1157,9 @@ class ConcurrencyQueue:
         self._cached_status = None
         self._cached_status_ts = 0.0
         self._cached_metrics = {}
+        self._seen_req_ids = []
+        self._seen_req_id_set = set()
+        self._last_timings_at = 0.0
         self._tls = threading.local()
 
     def _get_json(self, path, timeout=0.9):
@@ -1050,13 +1254,21 @@ class ConcurrencyQueue:
             totals = m.get("totals") or {}
             engine = m.get("engine") or {}
             last_t = v1.get("last_timings") or {}
+            live_pre = float(live.get("prefill_tok_s_mean") or 0.0)
+            live_dec = float(live.get("tok_s") or live.get("tok_s_mean") or 0.0)
             summary = {
                 "state": live.get("state", "unknown"),
                 "queued": live.get("queued", 0),
-                "prefill_tok_s": live.get("prefill_tok_s_mean") or last_t.get("prompt_per_second") or 0.0,
-                "decode_tok_s": live.get("tok_s") or live.get("tok_s_mean") or last_t.get("predicted_per_second") or 0.0,
-                "drafts_offered": totals.get("drafts_offered", 0),
-                "drafts_accepted": totals.get("drafts_accepted", 0),
+                "live_prefill_tok_s": round(live_pre, 1) if live_pre > 0 else 0.0,
+                "live_decode_tok_s": round(live_dec, 1) if live_dec > 0 else 0.0,
+                "prefill_tok_s": live_pre or float(last_t.get("prompt_per_second") or 0.0),
+                "decode_tok_s": live_dec or float(last_t.get("predicted_per_second") or 0.0),
+                "drafts_offered": int(totals.get("drafts_offered") or 0),
+                "drafts_accepted": int(totals.get("drafts_accepted") or 0),
+                "drafting": str(engine.get("drafting") or ""),
+                "mtp": engine.get("mtp"),
+                "totals_prompt_tokens": int(totals.get("prompt_tokens") or 0),
+                "totals_reused_tokens": int(totals.get("reused") or 0),
                 "engine_version": engine.get("version") or v1.get("engine") or "-",
                 "uptime_s": v1.get("uptime_s", 0),
                 "last_timings": last_t,
@@ -1067,6 +1279,88 @@ class ConcurrencyQueue:
         except Exception:
             with self._lock:
                 return dict(self._cached_metrics)
+
+    def fetch_request_timings(self, t_up=0.0, expect_prompt=0, expect_output=0):
+        """抓取本轮刚完成请求的引擎侧精确计时（兼容 strata-glimmer / q4-lite / basalt），避免重复记账。"""
+        def _close(a, b):
+            if b <= 0 or a <= 0:
+                return True
+            return abs(int(a) - int(b)) <= max(4, int(b * 0.08))
+
+        try:
+            m = self._get_json("/metrics", timeout=0.45)
+            reqs = m.get("requests") if isinstance(m, dict) else None
+            if isinstance(reqs, list) and reqs:
+                ordered = sorted(
+                    (r for r in reqs if isinstance(r, dict)),
+                    key=lambda r: float(r.get("time") or 0.0),
+                    reverse=True,
+                )
+                with self._lock:
+                    seen = set(self._seen_req_id_set)
+                for r in ordered[:8]:
+                    rid = str(r.get("id") or "")
+                    rtime = float(r.get("time") or 0.0)
+                    if rid and rid in seen:
+                        continue
+                    if t_up > 0 and rtime > 0 and rtime < (t_up - 2.5):
+                        continue
+                    pt = int(r.get("prompt_tokens") or 0)
+                    reused = int(r.get("reused") or 0)
+                    out_t = int(r.get("output_tokens") or r.get("engine_generated") or 0)
+                    if not (_close(pt, expect_prompt) and _close(out_t, expect_output)):
+                        continue
+                    if rid:
+                        with self._lock:
+                            self._seen_req_ids.append(rid)
+                            self._seen_req_id_set.add(rid)
+                            while len(self._seen_req_ids) > 200:
+                                old_id = self._seen_req_ids.pop(0)
+                                self._seen_req_id_set.discard(old_id)
+                    p_eval = max(0, pt - reused)
+                    p_ms = float(r.get("prompt_ms") or 0.0)
+                    d_ms = float(r.get("decode_ms") or 0.0)
+                    if p_ms > 0 or d_ms > 0:
+                        return {
+                            "source": "metrics",
+                            "prompt_eval_tokens": p_eval,
+                            "prefill_ms": p_ms,
+                            "eval_tokens": out_t,
+                            "decode_ms": d_ms,
+                            "cached_tokens": reused,
+                            "prompt_tokens": pt,
+                        }
+        except Exception:
+            pass
+        try:
+            v1 = self._get_json("/v1/status", timeout=0.45)
+            lt = v1.get("last_timings") if isinstance(v1, dict) else None
+            if isinstance(lt, dict):
+                at = float(lt.get("at") or 0.0)
+                with self._lock:
+                    prev_at = self._last_timings_at
+                if at > 0 and at != prev_at and (t_up <= 0 or at >= (t_up - 2.5)):
+                    p_n = int(lt.get("prompt_n") or 0)
+                    c_n = int(lt.get("cache_n") or 0)
+                    o_n = int(lt.get("predicted_n") or 0)
+                    if _close(p_n + c_n, expect_prompt) and _close(o_n, expect_output):
+                        with self._lock:
+                            self._last_timings_at = at
+                        p_ms = float(lt.get("prompt_ms") or 0.0)
+                        d_ms = float(lt.get("predicted_ms") or 0.0)
+                        if p_ms > 0 or d_ms > 0:
+                            return {
+                                "source": "status_last_timings",
+                                "prompt_eval_tokens": max(0, p_n),
+                                "prefill_ms": p_ms,
+                                "eval_tokens": max(0, o_n),
+                                "decode_ms": d_ms,
+                                "cached_tokens": max(0, c_n),
+                                "prompt_tokens": max(0, p_n + c_n),
+                            }
+        except Exception:
+            pass
+        return None
 
     def _grant_locked(self):
         granted = 0
@@ -3020,6 +3314,57 @@ def _parse_usage_tokens(usage_obj, prev_p=0, prev_c=0, prev_cac=0, prev_reas=0):
     return p_tok, c_tok, cac_tok, reas_tok
 
 
+def _resolve_display_speed(sm, spd):
+    """统一主卡片与 Mesh 本机卡片的实时/展示速度口径：推理中取实时流速度，空闲取本轮有效末值/加权均速。"""
+    sm = sm if isinstance(sm, dict) else {}
+    spd = spd if isinstance(spd, dict) else {}
+    state = str(sm.get("state") or "").lower()
+    is_live = state not in ("", "idle", "unknown", "ready")
+    pre_live = float(sm.get("live_prefill_tok_s") or 0.0) if is_live else 0.0
+    dec_live = float(sm.get("live_decode_tok_s") or 0.0) if is_live else 0.0
+    pre_disp = pre_live or float(spd.get("prefill_last") or spd.get("prefill_avg") or 0.0)
+    dec_disp = dec_live or float(spd.get("decode_last") or spd.get("decode_avg") or 0.0)
+    return round(pre_disp, 1), round(dec_disp, 1)
+
+
+def _normalize_response_timings(timings):
+    """标准化 OpenAI/llama.cpp/basalt 响应中的 timings 字段。"""
+    if not isinstance(timings, dict):
+        return None
+    p_n = timings.get("prompt_n")
+    p_ms = float(timings.get("prompt_ms") or 0.0)
+    d_n = timings.get("predicted_n")
+    d_ms = float(timings.get("predicted_ms") or 0.0)
+    if p_ms <= 0 and d_ms <= 0:
+        return None
+    return {
+        "source": "response_timings",
+        "prompt_eval_tokens": max(0, int(p_n or 0)),
+        "prefill_ms": max(0.0, p_ms),
+        "eval_tokens": max(0, int(d_n or 0)),
+        "decode_ms": max(0.0, d_ms),
+        "cached_tokens": max(0, int(timings.get("cache_n") or 0)),
+    }
+
+
+def _extract_timings_from_sse_event(evt_bytes):
+    """从 SSE 事件块中提取可选的 timings 字典。"""
+    for ln in evt_bytes.decode("utf-8", errors="ignore").splitlines():
+        s = ln.strip()
+        if not s.startswith("data:"):
+            continue
+        payload_s = s[5:].strip()
+        if not payload_s.startswith("{"):
+            continue
+        try:
+            obj = json.loads(payload_s)
+        except Exception:
+            continue
+        if isinstance(obj, dict) and isinstance(obj.get("timings"), dict):
+            return obj["timings"]
+    return None
+
+
 def _update_usage_from_sse_event(evt_bytes, p_tok, c_tok, cac_tok, reas_tok):
     """从完整 SSE 事件块提取 usage，兼容单行/多行 data:（有或无空格）及嵌套 response.usage。"""
     data_lines = []
@@ -3722,9 +4067,11 @@ class StrataGatewayServer(ExclusiveThreadingHTTPServer):
         self.recent = []
         super().__init__(server_address, handler_cls)
 
-    def local_cluster_status(self):
-        st = self.queue.get_dynamic_status(self.pruning_cfg)
-        spd = self.speed.summary()
+    def local_cluster_status(self, conc=None, sm=None, spd=None):
+        st = conc if isinstance(conc, dict) else self.queue.get_dynamic_status(self.pruning_cfg)
+        eff_sm = sm if isinstance(sm, dict) else self.queue.get_strata_metrics()
+        eff_spd = spd if isinstance(spd, dict) else self.speed.summary(model=st["model_name"])
+        _pre_disp, dec_disp = _resolve_display_speed(eff_sm, eff_spd)
         return self.mesh.build_local_status(
             backend_online=st["backend_online"],
             is_idle=(not self.queue.is_busy()) and st["text_active"] == 0,
@@ -3732,11 +4079,53 @@ class StrataGatewayServer(ExclusiveThreadingHTTPServer):
             active_holder=st["active_holder"],
             slot_ctx=st["slot_ctx"],
             guard_redline=st["guard_threshold"],
-            decode_tps=spd.get("decode_last") or spd.get("decode_avg") or 0.0,
+            decode_tps=dec_disp,
             gpu_status=self.gpu.get_status(),
             active_requests=st.get("active_requests"),
             waiting_queue=st.get("waiting_queue"),
         )
+
+    def record_request_speed(self, model="", p_tok=0, cac_tok=0, c_tok=0,
+                             ttft_ms=None, dec_wall_s=None, has_img=False,
+                             response_timings=None, t_up=0.0,
+                             allow_backend_poll=True, usage_has_compl=True):
+        """统一采集并按门槛记录 Prefill/Decode 速度，返回用于流水展示的 (ttft_ms, decode_tps)。"""
+        eng = _normalize_response_timings(response_timings)
+        if eng is None and allow_backend_poll:
+            eng = self.queue.fetch_request_timings(
+                t_up=t_up, expect_prompt=int(p_tok or 0), expect_output=int(c_tok or 0),
+            )
+        pre_tok = 0
+        pre_sec = 0.0
+        dec_tok = 0
+        dec_sec = 0.0
+        eff_ttft_ms = ttft_ms
+        if eng is not None:
+            pre_tok = int(eng.get("prompt_eval_tokens") or 0)
+            pre_sec = float(eng.get("prefill_ms") or 0.0) / 1000.0
+            dec_tok = int(eng.get("eval_tokens") or 0)
+            dec_sec = float(eng.get("decode_ms") or 0.0) / 1000.0
+            if eff_ttft_ms is None and eng.get("prefill_ms"):
+                eff_ttft_ms = int(round(float(eng["prefill_ms"])))
+        else:
+            if p_tok and ttft_ms is not None and ttft_ms > 0:
+                pre_tok = max(0, int(p_tok) - max(0, int(cac_tok or 0)))
+                pre_sec = float(ttft_ms) / 1000.0
+            if usage_has_compl and c_tok and dec_wall_s is not None and dec_wall_s > 0:
+                dec_tok = int(c_tok)
+                dec_sec = float(dec_wall_s)
+        # 图像编码会显著拉长 prompt_ms，避免污染纯文本 Prefill 速度统计
+        if has_img:
+            pre_tok = 0
+            pre_sec = 0.0
+        self.speed.record(
+            decode_tok=dec_tok, decode_sec=dec_sec,
+            prefill_tok=pre_tok, prefill_sec=pre_sec,
+            model=model,
+        )
+        valid_dec = self.speed._valid_sample("decode", dec_tok, dec_sec)
+        disp_tps = valid_dec[2] if valid_dec is not None else 0.0
+        return eff_ttft_ms, disp_tps
 
     def record_recent(self, entry):
         with self.runtime_lock:
@@ -3977,7 +4366,13 @@ class GatewayHandler(BaseHTTPRequestHandler):
         if path in ("/api/speed", "/v1/api/speed"):
             if self._auth() is None:
                 return
-            self._send_json(200, {"status": "ok", "speed_today": srv.speed.summary()})
+            model_name = srv.queue.get_active_model_name()
+            sm = srv.queue.get_strata_metrics()
+            spd = srv.speed.summary(model=model_name)
+            pre_disp, dec_disp = _resolve_display_speed(sm, spd)
+            spd["prefill_display_tps"] = pre_disp
+            spd["decode_display_tps"] = dec_disp
+            self._send_json(200, {"status": "ok", "speed_today": spd})
             return
 
         if path in ("/v1/stats", "/stats", "/v1/billing", "/billing"):
@@ -3988,8 +4383,13 @@ class GatewayHandler(BaseHTTPRequestHandler):
             bill_all = srv.billing.snapshot_all()
             m_sum = srv.billing.summary(start_date=f"{month}-01", end_date=f"{month}-31")
             tier, pmeta = srv.billing.pricing_meta()
-            lstat = srv.local_cluster_status()
             conc = srv.queue.get_dynamic_status(srv.pruning_cfg)
+            sm = srv.queue.get_strata_metrics()
+            spd = srv.speed.summary(today, model=conc["model_name"])
+            pre_disp, dec_disp = _resolve_display_speed(sm, spd)
+            spd["prefill_display_tps"] = pre_disp
+            spd["decode_display_tps"] = dec_disp
+            lstat = srv.local_cluster_status(conc=conc, sm=sm, spd=spd)
             with srv.runtime_lock:
                 rt = dict(srv.runtime_stats)
                 ac = dict(srv.auto_counts)
@@ -4001,11 +4401,11 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 "core_sha256": lstat["core_sha256"],
                 "pricing_standard": pmeta["standard"], "active_tier": tier,
                 "billing_today": bill_all.get(today, {}), "billing_month": m_sum,
-                "billing_all": bill_all, "speed_today": srv.speed.summary(today),
+                "billing_all": bill_all, "speed_today": spd,
                 "gpu": srv.gpu.get_status(), "concurrency": conc,
                 "active_requests": conc.get("active_requests") or [],
                 "waiting_queue": conc.get("waiting_queue") or [],
-                "strata_metrics": srv.queue.get_strata_metrics(),
+                "strata_metrics": sm,
                 "runtime": rt, "auto_spec": _build_stats_auto_spec(srv.profile),
                 "profile_policy": {
                     "forced_thinking": bool(srv.profile.get("forced_thinking")),
@@ -4542,16 +4942,22 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     bill_p = p_tok + cont_prompt
                     bill_c = min(bill_p, cac_tok + cont_prompt)
                     srv.billing.record(bill_key, kname, bill_p, c_tok, cached_tok=bill_c, images=1 if has_img else 0, bucket_key=bill_bucket, origin_ip_tag=origin_ip_tag)
-                    # Decode 速度只统计纯净主流式阶段，绝不被补刀耗时污染
-                    dec_s = max(0.05, t_stream_end - (t_up + ((ttft_ms or 0) / 1000.0)))
-                    tps = round(main_compl_t / dec_s, 1) if main_compl_t >= 8 else 0.0
-                    if tps > 0:
-                        srv.speed.record(decode_tps=tps, decode_tok=main_compl_t, decode_sec=dec_s)
+                    # Decode 速度只统计纯净主流式阶段，绝不被补刀耗时污染；不硬钳 0.05s 避免制造假峰值
+                    dec_wall_s = (t_stream_end - (t_up + ((ttft_ms or 0) / 1000.0))) if ttft_ms is not None else None
+                    eff_ttft_ms, tps = srv.record_request_speed(
+                        model=active_model,
+                        p_tok=p_tok, cac_tok=cac_tok, c_tok=main_compl_t,
+                        ttft_ms=ttft_ms, dec_wall_s=dec_wall_s, has_img=has_img,
+                        response_timings=st_res.get("timings"), t_up=t_up,
+                        allow_backend_poll=(cont_rounds == 0 and not st_res["aborted"]),
+                        usage_has_compl=bool(st_res.get("usage_has_compl", False)),
+                    )
                     status_str = f"OK(cont={cont_rounds})" if cont_rounds else ("ABORT" if st_res["aborted"] else "OK")
-                    srv.record_recent({"t": time.strftime("%H:%M:%S"), "key": bill_key, "client_name": kname, "route": "local", "task": task_label, "prompt_tokens": p_tok, "completion_tokens": c_tok, "cached_tokens": cac_tok, "trimmed": guard_triggered, "ttft": f"{ttft_ms}ms" if ttft_ms is not None else "-", "tps": f"{tps:.1f}" if tps else "-", "ms": tot_ms, "status": status_str})
+                    srv.record_recent({"t": time.strftime("%H:%M:%S"), "key": bill_key, "client_name": kname, "route": "local", "task": task_label, "prompt_tokens": p_tok, "completion_tokens": c_tok, "cached_tokens": cac_tok, "trimmed": guard_triggered, "ttft": f"{eff_ttft_ms}ms" if eff_ttft_ms is not None else "-", "tps": f"{tps:.1f}" if tps else "-", "ms": tot_ms, "status": status_str})
                 else:
                     ttft_ms = None
                     p_tok = c_tok = cac_tok = reas_tok = 0
+                    stream_timings = None
                     buf = b""
                     while not cancel_ev.is_set():
                         chunk = resp.read(4096)
@@ -4578,12 +4984,18 @@ class GatewayHandler(BaseHTTPRequestHandler):
                                     cancel_ev.set()
                                     break
                             p_tok, c_tok, cac_tok, reas_tok = _update_usage_from_sse_event(evt, p_tok, c_tok, cac_tok, reas_tok)
+                            et = _extract_timings_from_sse_event(evt)
+                            if et is not None:
+                                stream_timings = et
                         if client_gone[0]:
                             break
                     if buf and not client_gone[0]:
                         if buf.strip():
                             out_buf = self._process_sse_event(buf, guard_triggered, guard_saved, has_tools, translated_from)
                             p_tok, c_tok, cac_tok, reas_tok = _update_usage_from_sse_event(buf, p_tok, c_tok, cac_tok, reas_tok)
+                            et = _extract_timings_from_sse_event(buf)
+                            if et is not None:
+                                stream_timings = et
                         else:
                             out_buf = buf
                         with wfile_lock:
@@ -4592,18 +5004,27 @@ class GatewayHandler(BaseHTTPRequestHandler):
                                 self.wfile.flush()
                             except Exception:
                                 pass
-                    tot_ms = int((time.time() - t0) * 1000)
+                    t_stream_end = time.time()
+                    tot_ms = int((t_stream_end - t0) * 1000)
                     srv.ctx_guard.calibrate(est_tok, p_tok)
                     srv.prefix_diag.check_cache_cliff(upstream_sid, p_tok, cac_tok, fp_info)
                     srv.billing.record(bill_key, kname, p_tok, c_tok, cached_tok=cac_tok, images=1 if has_img else 0, bucket_key=bill_bucket, origin_ip_tag=origin_ip_tag)
-                    dec_s = max(0.05, (time.time() - t_up) - ((ttft_ms or 0) / 1000.0))
-                    tps = round(c_tok / dec_s, 1) if c_tok >= 8 else 0.0
-                    if tps > 0:
-                        srv.speed.record(decode_tps=tps, decode_tok=c_tok, decode_sec=dec_s)
-                    srv.record_recent({"t": time.strftime("%H:%M:%S"), "key": bill_key, "client_name": kname, "route": "local", "task": task_label, "prompt_tokens": p_tok, "completion_tokens": c_tok, "cached_tokens": cac_tok, "trimmed": guard_triggered, "ttft": f"{ttft_ms}ms" if ttft_ms is not None else "-", "tps": f"{tps:.1f}" if tps else "-", "ms": tot_ms, "status": "OK"})
+                    dec_wall_s = (t_stream_end - (t_up + ((ttft_ms or 0) / 1000.0))) if ttft_ms is not None else None
+                    eff_ttft_ms, tps = srv.record_request_speed(
+                        model=active_model,
+                        p_tok=p_tok, cac_tok=cac_tok, c_tok=c_tok,
+                        ttft_ms=ttft_ms, dec_wall_s=dec_wall_s, has_img=has_img,
+                        response_timings=stream_timings, t_up=t_up,
+                        allow_backend_poll=(not client_gone[0]),
+                        usage_has_compl=(c_tok > 0),
+                    )
+                    srv.record_recent({"t": time.strftime("%H:%M:%S"), "key": bill_key, "client_name": kname, "route": "local", "task": task_label, "prompt_tokens": p_tok, "completion_tokens": c_tok, "cached_tokens": cac_tok, "trimmed": guard_triggered, "ttft": f"{eff_ttft_ms}ms" if eff_ttft_ms is not None else "-", "tps": f"{tps:.1f}" if tps else "-", "ms": tot_ms, "status": "OK"})
             else:
                 raw_resp = resp.read()
                 data = json.loads(raw_resp.decode("utf-8", errors="replace"))
+                main_resp_timings = data.get("timings") if isinstance(data, dict) and isinstance(data.get("timings"), dict) else None
+                _, main_u0 = _extract_usage_owner(data)
+                main_p0, main_c0, main_cac0, _ = _parse_usage_tokens(main_u0) if isinstance(main_u0, dict) else (0, 0, 0, 0)
                 # 非流式补刀（与流式补刀共用判定、拼接与让路保序逻辑）
                 cont_rounds = 0
                 cont_prompt = 0
@@ -4666,7 +5087,15 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     _inject_usage_cost(u, bill_info)
                     usage_owner["usage"] = adjust_usage_for_client(u, guard_triggered, guard_saved)
                     tot_ms = int((time.time() - t0) * 1000)
-                    srv.record_recent({"t": time.strftime("%H:%M:%S"), "key": bill_key, "client_name": kname, "route": "local", "task": task_label, "prompt_tokens": p_tok, "completion_tokens": c_tok, "cached_tokens": cac_tok, "trimmed": guard_triggered, "ttft": "-", "tps": "-", "ms": tot_ms, "status": f"OK(cont={cont_rounds})" if cont_rounds else "OK"})
+                    eff_ttft_ms, tps = srv.record_request_speed(
+                        model=active_model,
+                        p_tok=main_p0 or p_tok, cac_tok=main_cac0 or cac_tok, c_tok=main_c0 or c_tok,
+                        ttft_ms=None, dec_wall_s=None, has_img=has_img,
+                        response_timings=main_resp_timings, t_up=t_up,
+                        allow_backend_poll=(cont_rounds == 0),
+                        usage_has_compl=bool(main_c0 or c_tok),
+                    )
+                    srv.record_recent({"t": time.strftime("%H:%M:%S"), "key": bill_key, "client_name": kname, "route": "local", "task": task_label, "prompt_tokens": p_tok, "completion_tokens": c_tok, "cached_tokens": cac_tok, "trimmed": guard_triggered, "ttft": f"{eff_ttft_ms}ms" if eff_ttft_ms is not None else "-", "tps": f"{tps:.1f}" if tps else "-", "ms": tot_ms, "status": f"OK(cont={cont_rounds})" if cont_rounds else "OK"})
                 if translated_from == "anthropic":
                     data = translate_openai_to_anthropic(data, req_model or active_model)
                 elif translated_from == "responses":
@@ -4703,6 +5132,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
         ttft_ms = None
         chunk_id, chunk_model, chunk_created = "chatcmpl-gw", str(body.get("model") or ""), int(time.time())
         usage = {}
+        stream_timings = None
         out_text = []
         seen_tc = bool(has_tools)
         finish_reason = None
@@ -4728,7 +5158,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     return False
 
         def _handle_event(evt_bytes):
-            nonlocal ttft_ms, chunk_id, chunk_model, chunk_created, usage, seen_tc, finish_reason, held_finish, held_usage, held_done
+            nonlocal ttft_ms, chunk_id, chunk_model, chunk_created, usage, stream_timings, seen_tc, finish_reason, held_finish, held_usage, held_done
             lines = evt_bytes.decode("utf-8", errors="replace").splitlines()
             for ln in lines:
                 s = ln.strip()
@@ -4764,6 +5194,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     chunk_created = j["created"]
                 if isinstance(j.get("usage"), dict):
                     usage = {**usage, **j["usage"]}
+                if isinstance(j.get("timings"), dict):
+                    stream_timings = j["timings"]
 
                 choices = j.get("choices") or []
                 ch0 = choices[0] if choices and isinstance(choices[0], dict) else None
@@ -4826,7 +5258,9 @@ class GatewayHandler(BaseHTTPRequestHandler):
 
         # 在补刀开始前锁定纯净主流式结束时间与主生成 token 数
         t_stream_end = time.time()
-        main_compl_t = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
+        raw_main_compl = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
+        usage_has_compl = raw_main_compl > 0
+        main_compl_t = raw_main_compl
         if not main_compl_t and out_text:
             main_compl_t = rough_estimate_tokens("".join(out_text))
 
@@ -4947,6 +5381,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
             "cont_rounds": cont_rounds,
             "ttft_ms": ttft_ms,
             "main_compl_t": main_compl_t,
+            "usage_has_compl": usage_has_compl,
+            "timings": stream_timings,
             "t_stream_end": t_stream_end,
             "out_text": "".join(out_text),
             "finish_reason": finish_reason,

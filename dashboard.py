@@ -1,10 +1,9 @@
 # -*- coding: utf-8 -*-
 """
 Strata 统一极客暗夜监控大屏（零第三方依赖）
-- 承袭暗夜玻璃态美学：霓虹青/绿/紫/黄状态指示、速度/缓存/计费/8档自适应/月度热力日历
-- 融合实时 nvidia-smi 显卡条、GPU 详情卡与服务端口矩阵
-- 新增「🌐 多机算力集群 Mesh」卡片：实时比对 git_commit 与 core_sha256，防版本漂移
-- 彻底移除 78.1GB 硬编码，所有数值按实时探针与账本动态渲染
+- 五区同域聚合布局：顶栏与硬件引擎总览 → 性能 4 卡 → 队列与槽位 → 账本与自适应策略 → 集群 Mesh 与端口矩阵
+- 速度卡片采用“当前连贯任务窗口（Burst）”Token 加权均速与有效峰值，与 Mesh 本机卡片共用同一数据源
+- 投机解码卡片按 /metrics.engine.drafting 动态识别 DFlash-2 / MTP，零硬编码节点/模型/容量
 """
 
 import html as _html
@@ -38,7 +37,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     background-color: var(--bg);
     color: var(--text);
     font-family: 'Inter', 'Segoe UI', 'Microsoft YaHei', sans-serif;
-    padding: 20px;
+    padding: 18px 20px 28px;
     min-height: 100vh;
     background-image:
       radial-gradient(circle at 14px 14px, rgba(56, 189, 248, 0.045) 1px, transparent 1px),
@@ -52,36 +51,56 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     50% { transform: scale(1.35); opacity: 0.45; }
     100% { transform: scale(1); opacity: 1; }
   }
-  .container { max-width: 1420px; margin: 0 auto; }
+  .container { max-width: 1460px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+  .zone { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+
+  /* 区 1: 顶栏与硬件引擎总览条 */
   .header {
     display: flex; justify-content: space-between; align-items: center;
-    padding: 15px 22px; background: rgba(10, 15, 26, 0.86);
+    padding: 12px 18px; background: rgba(10, 15, 26, 0.88);
     backdrop-filter: blur(18px); border: 1px solid var(--border);
-    border-radius: 16px; margin-bottom: 16px; flex-wrap: wrap; gap: 12px;
-    box-shadow: 0 8px 32px rgba(0,0,0,0.6), inset 0 1px 0 rgba(255,255,255,0.06);
+    border-radius: 15px; gap: 12px; flex-wrap: nowrap;
+    box-shadow: 0 8px 30px rgba(0,0,0,0.58), inset 0 1px 0 rgba(255,255,255,0.06);
   }
-  .title { font-size: 19px; font-weight: 800; color: #fff; display: flex; align-items: center; gap: 10px; }
+  .title {
+    font-size: 18px; font-weight: 800; color: #fff;
+    display: flex; align-items: center; gap: 9px; white-space: nowrap; flex-shrink: 0;
+  }
+  .header-actions {
+    display: flex; align-items: center; gap: 7px; flex-wrap: nowrap;
+    min-width: 0; justify-content: flex-end;
+  }
+  .model-pill { max-width: 400px; overflow: hidden; }
+  .model-pill strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 240px; display: inline-block; vertical-align: bottom; }
+  @media (max-width: 1240px) {
+    .header { flex-wrap: wrap; }
+    .header-actions { flex-wrap: wrap; justify-content: flex-start; width: 100%; }
+  }
+
   .badge {
     background: rgba(0, 240, 255, 0.12); color: var(--accent);
-    font-size: 11px; padding: 3px 9px; border-radius: 6px;
-    border: 1px solid rgba(0, 240, 255, 0.35); font-family: var(--mono);
+    font-size: 11px; padding: 3px 8px; border-radius: 6px;
+    border: 1px solid rgba(0, 240, 255, 0.34); font-family: var(--mono);
+    white-space: nowrap; flex-shrink: 0;
   }
   .badge-ok { background: rgba(0,255,157,0.12); color: var(--accent-green); border-color: rgba(0,255,157,0.4); }
   .badge-warn { background: rgba(250,204,21,0.14); color: var(--accent-yellow); border-color: rgba(250,204,21,0.45); }
   .badge-err { background: rgba(255,51,102,0.14); color: var(--accent-red); border-color: rgba(255,51,102,0.45); }
-  .header-actions { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
+  .badge-muted { background: rgba(148,163,184,0.12); color: #cbd5e1; border-color: rgba(148,163,184,0.28); }
   .btn {
     background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.14); color: #e2e8f0;
-    padding: 6px 13px; border-radius: 8px; cursor: pointer; font-size: 12px; font-weight: 600;
+    padding: 6px 11px; border-radius: 8px; cursor: pointer; font-size: 11.5px; font-weight: 600;
     font-family: var(--mono); text-decoration: none; transition: all 0.2s;
+    white-space: nowrap; flex-shrink: 0; display: inline-flex; align-items: center; gap: 5px;
   }
   .btn:hover { background: rgba(0,240,255,0.15); border-color: var(--accent); color: #fff; }
   .btn:disabled { opacity: 0.55; cursor: not-allowed; }
   .btn-update { border-color: rgba(0,240,255,0.35); color: #e0faff; }
   .btn-update.has-update { border-color: rgba(250,204,21,0.7); box-shadow: 0 0 12px rgba(250,204,21,0.22); }
+
   .update-bar-panel {
     background: rgba(10, 15, 26, 0.90); border: 1px solid rgba(0,240,255,0.28);
-    border-radius: 12px; padding: 11px 16px; margin-bottom: 14px;
+    border-radius: 12px; padding: 11px 16px;
     box-shadow: 0 8px 24px rgba(0,0,0,0.45);
   }
   .update-bar-track { width: 100%; height: 8px; background: rgba(255,255,255,0.09); border-radius: 4px; overflow: hidden; }
@@ -89,92 +108,122 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .update-bar-fill.restarting { background: linear-gradient(90deg, #00f0ff, #b026ff); animation: pulse 1.6s infinite; }
   .update-bar-fill.success { background: linear-gradient(90deg, #00ff9d, #00f0ff); }
   .update-bar-fill.error { background: linear-gradient(90deg, #ff9900, #ff3366); }
+
   .pill {
-    display: inline-flex; align-items: center; gap: 7px; padding: 5px 11px;
-    border-radius: 8px; font-size: 12px; background: rgba(0,0,0,0.42);
+    display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px;
+    border-radius: 8px; font-size: 11.5px; background: rgba(0,0,0,0.42);
     border: 1px solid var(--border); font-family: var(--mono);
+    white-space: nowrap; flex-shrink: 0;
   }
-  .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
   .dot-green { background: var(--accent-green); box-shadow: 0 0 9px var(--accent-green); animation: pulse 2s infinite; }
   .dot-blue { background: var(--accent); box-shadow: 0 0 9px var(--accent); }
   .dot-orange { background: var(--accent-orange); box-shadow: 0 0 9px var(--accent-orange); }
   .dot-yellow { background: var(--accent-yellow); box-shadow: 0 0 9px var(--accent-yellow); }
   .dot-red { background: var(--accent-red); box-shadow: 0 0 9px var(--accent-red); }
 
-  .hud {
-    background: rgba(10, 15, 26, 0.82); border: 1px solid rgba(0,255,157,0.22);
-    border-radius: 14px; padding: 13px 18px; font-size: 12.5px; margin-bottom: 16px;
+  .hw-strip {
+    background: rgba(10, 15, 26, 0.84); border: 1px solid rgba(0,255,157,0.22);
+    border-radius: 14px; padding: 12px 18px;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.45);
   }
-  .hud-row {
+  .hw-top {
     display: flex; justify-content: space-between; align-items: center;
-    flex-wrap: wrap; gap: 10px; padding: 5px 0;
+    gap: 14px; flex-wrap: wrap; font-size: 12.5px;
   }
-  .hud-row:not(:last-child) { border-bottom: 1px solid rgba(255,255,255,0.06); }
+  .hw-gpu-info { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; }
+  .hw-right { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; font-family: var(--mono); font-size: 12px; }
+  .hw-eng-box {
+    display: inline-flex; align-items: center; gap: 8px;
+    padding: 4px 10px; border-radius: 8px;
+    background: rgba(0,0,0,0.45); border: 1px solid rgba(56,189,248,0.22);
+    white-space: nowrap;
+  }
+  .hw-divider { color: rgba(255,255,255,0.2); }
 
-  .grid {
-    display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
-    gap: 13px; margin-bottom: 16px;
+  /* 区 2: 核心推理性能 4 卡 */
+  .perf-grid {
+    display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 13px;
   }
-  @media (min-width: 1200px) { .grid { grid-template-columns: repeat(4, 1fr); } }
+  @media (max-width: 1120px) { .perf-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 640px) { .perf-grid { grid-template-columns: 1fr; } }
+
   .card {
     background: var(--card-bg); border: 1px solid var(--border);
     border-radius: 14px; padding: 15px 17px; position: relative; overflow: hidden;
-    transition: all 0.2s; box-shadow: 0 8px 24px rgba(0,0,0,0.45);
+    transition: all 0.2s; box-shadow: 0 8px 24px rgba(0,0,0,0.45); min-width: 0;
   }
   .card::before {
     content: ''; position: absolute; top: 0; left: 0; right: 0; height: 2px;
     background: linear-gradient(90deg, transparent, rgba(56,189,248,0.8), transparent); opacity: 0.45;
   }
   .card:hover { transform: translateY(-2px); border-color: var(--border-hover); background: var(--card-hover-bg); }
-  .card-tag { position: absolute; top: 11px; right: 13px; font-family: var(--mono); font-size: 10px; color: rgba(255,255,255,0.22); }
-  .card-label { font-size: 11.5px; color: var(--text-muted); font-weight: 600; margin-bottom: 5px; }
-  .card-value { font-size: 23px; font-weight: 800; font-family: var(--mono); margin: 5px 0; }
-  .card-sub { font-size: 11.5px; color: var(--text-muted); line-height: 1.5; }
+  .card-tag { position: absolute; top: 11px; right: 13px; font-family: var(--mono); font-size: 10px; color: rgba(255,255,255,0.24); }
+  .card-label { font-size: 11.5px; color: var(--text-muted); font-weight: 600; margin-bottom: 5px; padding-right: 34px; }
+  .card-value { font-size: 24px; font-weight: 800; font-family: var(--mono); margin: 5px 0 6px; white-space: nowrap; }
+  .card-sub { font-size: 11.5px; color: var(--text-muted); line-height: 1.5; font-family: var(--mono); }
+  .card-tip { cursor: help; border-bottom: 1px dashed rgba(56,189,248,0.32); display: inline-block; }
 
+  /* 通用面板与双栏 */
   .panel {
     background: var(--card-bg); border: 1px solid var(--border);
-    border-radius: 14px; padding: 17px 19px; margin-bottom: 16px;
+    border-radius: 14px; padding: 16px 18px; min-width: 0;
     box-shadow: 0 8px 26px rgba(0,0,0,0.45);
   }
   .panel-title {
-    font-size: 14.5px; font-weight: 700; margin-bottom: 13px;
-    display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;
+    font-size: 14px; font-weight: 700; margin-bottom: 12px;
+    display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;
   }
+  .two-col { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 13px; }
+  @media (max-width: 1024px) { .two-col { grid-template-columns: 1fr; } }
 
-  .mesh-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(310px, 1fr)); gap: 12px; }
-  .mesh-card {
-    background: rgba(0,0,0,0.42); border: 1px solid rgba(56,189,248,0.2);
-    border-radius: 12px; padding: 13px 15px; display: flex; flex-direction: column; gap: 6px;
+  /* 区 3: 队列准入 + 槽位水位 */
+  .adm-strip {
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    padding: 8px 12px; margin-bottom: 11px; border-radius: 10px;
+    background: rgba(0,0,0,0.38); border: 1px solid rgba(255,153,0,0.2);
+    font-size: 12px; font-family: var(--mono);
   }
-  .mesh-card.local { border-color: rgba(0,240,255,0.48); background: rgba(0,240,255,0.05); }
-  .mesh-card.drift { border-color: rgba(250,204,21,0.55); background: rgba(250,204,21,0.05); }
-  .mesh-card.offline { border-color: rgba(255,51,102,0.4); opacity: 0.85; }
-  .mesh-kv { font-size: 11.5px; color: var(--text-muted); font-family: var(--mono); line-height: 1.6; }
+  .adm-kpi { display: inline-flex; align-items: center; gap: 5px; }
+  .live-q-grid { display: grid; grid-template-columns: 1fr 1.2fr; gap: 10px; }
+  @media (max-width: 720px) { .live-q-grid { grid-template-columns: 1fr; } }
+  .live-q-box { background: rgba(0,0,0,0.40); border: 1px solid rgba(56,189,248,0.16); border-radius: 10px; padding: 10px 12px; min-height: 62px; }
+  .live-q-item { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 11.5px; font-family: var(--mono); padding: 4px 0; }
+  .live-q-item:not(:last-child) { border-bottom: 1px solid rgba(255,255,255,0.06); }
+  .mesh-tag { background: rgba(176,38,255,0.18); color: #d8b4fe; border: 1px solid rgba(176,38,255,0.45); border-radius: 4px; padding: 1px 5px; font-size: 10px; margin-left: 4px; }
 
-  .gpu-bar-wrap { width: 100%; height: 8px; background: rgba(255,255,255,0.09); border-radius: 4px; overflow: hidden; margin-top: 6px; }
+  .slots-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 11px; }
+  .slot-card { background: rgba(0,0,0,0.40); border: 1px solid rgba(56,189,248,0.18); border-radius: 11px; padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; }
+  .slot-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 12.5px; font-weight: 700; }
+  .slot-metrics { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 6px; font-family: var(--mono); font-size: 12px; }
+  .slot-bar-track { position: relative; width: 100%; height: 10px; background: rgba(255,255,255,0.09); border-radius: 5px; overflow: visible; }
+  .slot-bar-fill { height: 100%; border-radius: 5px; background: linear-gradient(90deg, #00f0ff, #38bdf8); transition: width 0.3s; }
+  .slot-bar-fill.warn { background: linear-gradient(90deg, #facc15, #ff9900); }
+  .slot-bar-fill.crit { background: linear-gradient(90deg, #ff9900, #ff3366); }
+  .slot-redline-mark { position: absolute; top: -3px; bottom: -3px; width: 2px; background: var(--accent-red); box-shadow: 0 0 7px var(--accent-red); border-radius: 1px; }
+  .slot-foot { display: flex; justify-content: space-between; align-items: center; font-size: 11px; color: var(--text-muted); font-family: var(--mono); }
+
+  /* 区 4: 账本与自适应策略 + 流水与热力日历 */
+  .bill-summary-strip {
+    display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;
+    padding: 8px 12px; margin-bottom: 10px; border-radius: 10px;
+    background: rgba(0,255,157,0.05); border: 1px solid rgba(0,255,157,0.2);
+    font-size: 12px; font-family: var(--mono);
+  }
+  .gpu-bar-wrap { width: 100%; height: 8px; background: rgba(255,255,255,0.09); border-radius: 4px; overflow: hidden; margin-top: 8px; }
   .gpu-bar-fill { height: 100%; background: linear-gradient(90deg, #00ff9d, #00f0ff); transition: width 0.3s; }
   .gpu-bar-fill.warn { background: linear-gradient(90deg, #facc15, #ff9900); }
   .gpu-bar-fill.crit { background: linear-gradient(90deg, #ff9900, #ff3366); }
 
-  .ports-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 11px; }
-  .port-box { background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.08); border-radius: 10px; padding: 10px 12px; }
-  .slots-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 11px; }
-  .slot-card { background: rgba(0,0,0,0.4); border: 1px solid rgba(255,255,255,0.08); border-radius: 11px; padding: 12px; }
-
   table { width: 100%; border-collapse: collapse; font-size: 12px; }
-  th { text-align: left; padding: 9px 11px; color: var(--text-muted); border-bottom: 1px solid rgba(255,255,255,0.08); font-size: 11px; text-transform: uppercase; }
-  td { padding: 10px 11px; border-bottom: 1px solid rgba(255,255,255,0.04); font-family: var(--mono); color: #cbd5e1; }
+  th { text-align: left; padding: 8px 10px; color: var(--text-muted); border-bottom: 1px solid rgba(255,255,255,0.08); font-size: 11px; text-transform: uppercase; white-space: nowrap; }
+  td { padding: 9px 10px; border-bottom: 1px solid rgba(255,255,255,0.04); font-family: var(--mono); color: #cbd5e1; }
   tr:hover td { background: rgba(0,240,255,0.035); color: #fff; }
-  .auto-table th, .auto-table td { white-space: nowrap; padding: 9px 8px; }
+  .auto-table th, .auto-table td { white-space: nowrap; padding: 8px; }
   .auto-table th:last-child, .auto-table td:last-child { text-align: right; }
   .auto-table td.auto-sampling { font-size: 11.5px; }
   .key-pill { background: rgba(0,240,255,0.12); color: var(--accent); padding: 2px 7px; border-radius: 5px; font-size: 11px; border: 1px solid rgba(0,240,255,0.28); white-space: nowrap; display: inline-block; }
-  .live-q-grid { display: grid; grid-template-columns: 1fr 1.4fr; gap: 12px; }
-  @media (max-width: 900px) { .live-q-grid { grid-template-columns: 1fr; } }
-  .live-q-box { background: rgba(0,0,0,0.40); border: 1px solid rgba(56,189,248,0.16); border-radius: 10px; padding: 10px 13px; min-height: 54px; }
-  .live-q-item { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; font-family: var(--mono); padding: 5px 0; }
-  .live-q-item:not(:last-child) { border-bottom: 1px solid rgba(255,255,255,0.06); }
-  .mesh-tag { background: rgba(176,38,255,0.18); color: #d8b4fe; border: 1px solid rgba(176,38,255,0.45); border-radius: 4px; padding: 1px 5px; font-size: 10px; margin-left: 4px; }
 
   .heatmap-nav { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .btn-nav { background: rgba(255,255,255,0.05); border: 1px solid var(--border); color: #fff; padding: 4px 10px; border-radius: 6px; cursor: pointer; font-size: 12px; font-family: var(--mono); }
@@ -183,7 +232,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .tab-pill.active { background: var(--accent); color: #000; font-weight: 700; }
   .calendar-weekdays { display: grid; grid-template-columns: repeat(7, 1fr); text-align: center; font-size: 11px; color: var(--text-muted); margin-bottom: 6px; }
   .calendar-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 6px; }
-  .cal-square { height: 46px; border-radius: 8px; display: flex; flex-direction: column; align-items: center; justify-content: center; font-family: var(--mono); font-size: 12px; font-weight: 600; border: 1px solid rgba(255,255,255,0.06); }
+  .cal-square { height: 44px; border-radius: 8px; display: flex; flex-direction: column; align-items: center; justify-content: center; font-family: var(--mono); font-size: 12px; font-weight: 600; border: 1px solid rgba(255,255,255,0.06); }
   .cal-square.empty { background: transparent; border: none; }
   .cal-square.is-today { outline: 2px solid var(--accent); outline-offset: 2px; }
   .level-0 { background: #0e1422; color: #475569; }
@@ -192,207 +241,236 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .level-3 { background: rgba(0,255,157,0.65); color: #000; font-weight: 700; }
   .level-4 { background: #00ff9d; color: #000; font-weight: 800; box-shadow: 0 0 10px rgba(0,255,157,0.45); }
 
-  .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
-  @media (max-width: 980px) { .two-col { grid-template-columns: 1fr; } }
+  /* 区 5: 集群 Mesh 与紧凑端口矩阵 */
+  .mesh-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(310px, 1fr)); gap: 12px; margin-bottom: 13px; }
+  .mesh-card {
+    background: rgba(0,0,0,0.42); border: 1px solid rgba(56,189,248,0.2);
+    border-radius: 12px; padding: 13px 15px; display: flex; flex-direction: column; gap: 5px;
+  }
+  .mesh-card.local { border-color: rgba(0,240,255,0.48); background: rgba(0,240,255,0.05); }
+  .mesh-card.drift { border-color: rgba(250,204,21,0.55); background: rgba(250,204,21,0.05); }
+  .mesh-card.offline { border-color: rgba(255,51,102,0.4); opacity: 0.85; }
+  .mesh-kv { font-size: 11.5px; color: var(--text-muted); font-family: var(--mono); line-height: 1.55; }
+  .ports-section { border-top: 1px solid rgba(255,255,255,0.08); padding-top: 12px; }
+  .ports-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 9px; font-size: 12.5px; font-weight: 700; color: #e2e8f0; }
+  .ports-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 10px; }
+  .port-box {
+    display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;
+    background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.08);
+    border-radius: 10px; padding: 9px 13px;
+  }
+  .port-url { font-size: 11.5px; color: #38bdf8; font-family: var(--mono); }
 </style>
 </head>
 <body>
 <div class="container">
-  <div class="header">
-    <div class="title">
-      <span class="dot dot-blue" style="width:10px;height:10px;"></span>
-      <span>Strata 统一推理栈</span>
-      <span class="badge" id="node-badge">__NODE_ID__ · __NODE_ROLE__</span>
-    </div>
-    <div class="header-actions">
-      <div class="pill" style="border-color:rgba(0,240,255,0.35);">
-        <span class="dot dot-green" id="engine-dot"></span>
-        <span style="color:var(--text-muted);">MODEL</span>
-        <strong id="hdr-model" style="color:#fff;">探测中...</strong>
-        <span class="badge" id="hdr-family" style="padding:2px 6px;">-</span>
+  <!-- 区 1 · 顶部全局栏与硬件总览条 -->
+  <section id="zone-top" class="zone">
+    <div class="header">
+      <div class="title">
+        <span class="dot dot-blue" style="width:10px;height:10px;"></span>
+        <span>Strata 统一推理栈</span>
+        <span class="badge" id="node-badge">__NODE_ID__ · __NODE_ROLE__</span>
       </div>
-      <div class="pill"><span class="dot dot-orange" id="gpu-dot"></span><span id="hdr-gpu">GPU: 探测中...</span></div>
-      <div class="pill"><span class="dot dot-blue" id="mesh-dot"></span><span id="hdr-mesh">Mesh: 探测中</span></div>
-      <a href="__BACKEND_URL__/" target="_blank" class="btn">💬 原生 WebUI</a>
-      <button class="btn" onclick="refreshAll()">⚡ 刷新</button>
-      <button class="btn btn-update" id="btn-update-gw" onclick="triggerGatewayUpdate(false)">🔄 一键更新网关<span id="update-new-badge" class="badge badge-warn" style="display:none;margin-left:6px;padding:1px 5px;font-size:10px;">有新版本</span></button>
-      <button class="btn" onclick="exportStats()">📦 导出 JSON</button>
-    </div>
-  </div>
-
-  <div class="update-bar-panel" id="update-bar-panel" style="display:none;">
-    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;font-size:12px;margin-bottom:7px;">
-      <span id="update-bar-msg" style="color:var(--text);">准备检查更新...</span>
-      <span id="update-bar-pct" style="font-family:var(--mono);color:var(--accent);font-weight:700;">0%</span>
-    </div>
-    <div class="update-bar-track"><div class="update-bar-fill" id="update-bar-fill"></div></div>
-  </div>
-
-  <div class="hud">
-    <div class="hud-row">
-      <div>🚀 <strong>核心栈指纹</strong>：<code id="hud-git">-</code> · SHA256 <code id="hud-sha">-</code> · 画像 <code id="hud-profile">-</code></div>
-      <div>🪙 <strong>峰谷计费 (<span id="hud-standard">DeepSeek-V4.1-Flash</span>)</strong>：<span id="hud-tier" class="badge">-</span></div>
-    </div>
-    <div class="hud-row">
-      <div>💰 <strong>今日虚拟算力</strong>：<strong id="hud-today-cny" style="color:#00ff9d;">¥0.0000</strong> (<span id="hud-today-usd" style="color:#38bdf8;">$0.0000</span>) · 本月 <strong id="hud-month-cny" style="color:#00f0ff;">¥0.0000</strong> · 今日请求 <strong id="hud-today-calls">0</strong></div>
-      <div>🛡️ <strong>上下文保护</strong>：红线 <code id="hud-redline">-</code> / 单槽 <code id="hud-slot-ctx">-</code> · KV 命中率 <strong id="hud-hitrate" style="color:#00ff9d;">0.0%</strong> · 队列 <strong id="hud-queue">0</strong></div>
-    </div>
-  </div>
-
-  <!-- 实时 nvidia-smi 显卡条 -->
-  <div class="panel" id="gpu-strip-panel" style="padding:13px 18px;">
-    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;font-size:12.5px;">
-      <div>🎮 <strong id="gpu-strip-name">NVIDIA GPU 实时监控</strong> <span id="gpu-strip-meta" style="color:var(--text-muted);font-family:var(--mono);margin-left:8px;">-</span></div>
-      <div style="font-family:var(--mono);color:#00f0ff;" id="gpu-strip-vram">-</div>
-    </div>
-    <div class="gpu-bar-wrap"><div class="gpu-bar-fill" id="gpu-bar-fill" style="width:0%;"></div></div>
-  </div>
-
-  <!-- 实时执行与排队队列 -->
-  <div class="panel" id="live-queue-panel" style="padding:13px 18px;">
-    <div class="panel-title" style="margin-bottom:10px;">
-      <span>🚦 实时执行与排队队列</span>
-      <span id="live-q-summary" class="badge">同步中...</span>
-    </div>
-    <div class="live-q-grid">
-      <div class="live-q-box">
-        <div style="font-size:11px;color:var(--text-muted);margin-bottom:6px;font-weight:600;">正在执行 (Active)</div>
-        <div id="live-active-list"><span style="color:var(--text-muted);font-size:12px;">当前空闲</span></div>
-      </div>
-      <div class="live-q-box">
-        <div style="font-size:11px;color:var(--text-muted);margin-bottom:6px;font-weight:600;">排队等待 (Waiting)</div>
-        <div id="live-waiting-list"><span style="color:#00ff9d;font-size:12px;">✅ 当前队列空闲</span></div>
+      <div class="header-actions">
+        <div class="pill model-pill" style="border-color:rgba(0,240,255,0.35);">
+          <span class="dot dot-green" id="engine-dot"></span>
+          <strong id="hdr-model" style="color:#fff;">探测中...</strong>
+          <span class="badge" id="hdr-family" style="padding:2px 6px;">-</span>
+        </div>
+        <div class="pill"><span class="dot dot-blue" id="mesh-dot"></span><span id="hdr-mesh">Mesh: 探测中</span></div>
+        <a href="__BACKEND_URL__/" target="_blank" class="btn">💬 原生 WebUI</a>
+        <button class="btn" onclick="refreshAll()">⚡ 刷新</button>
+        <button class="btn btn-update" id="btn-update-gw" onclick="triggerGatewayUpdate(false)">🔄 一键更新网关<span id="update-new-badge" class="badge badge-warn" style="display:none;margin-left:4px;padding:1px 5px;font-size:10px;">新版本</span></button>
+        <button class="btn" onclick="exportStats()">📦 导出 JSON</button>
       </div>
     </div>
-  </div>
 
-  <!-- 8 指标卡片 -->
-  <div class="grid">
-    <div class="card">
-      <div class="card-tag">//01</div>
-      <div class="card-label">⚡ Prefill 预填速度</div>
-      <div class="card-value" id="c-prefill" style="color:var(--accent);">-- tok/s</div>
-      <div class="card-sub" id="c-prefill-sub">今日均速 -- | 峰值 --</div>
+    <div class="update-bar-panel" id="update-bar-panel" style="display:none;">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;font-size:12px;margin-bottom:7px;">
+        <span id="update-bar-msg" style="color:var(--text);">准备检查更新...</span>
+        <span id="update-bar-pct" style="font-family:var(--mono);color:var(--accent);font-weight:700;">0%</span>
+      </div>
+      <div class="update-bar-track"><div class="update-bar-fill" id="update-bar-fill"></div></div>
     </div>
-    <div class="card">
-      <div class="card-tag">//02</div>
-      <div class="card-label">🔥 Decode 吐字速度</div>
-      <div class="card-value" id="c-decode" style="color:var(--accent-green);">-- tok/s</div>
-      <div class="card-sub" id="c-decode-sub">今日均速 -- | 峰值 --</div>
-    </div>
-    <div class="card">
-      <div class="card-tag">//03</div>
-      <div class="card-label">🧠 单槽容量与活跃占用</div>
-      <div class="card-value" id="c-ctx" style="color:var(--accent-blue);">- / -</div>
-      <div class="card-sub" id="c-ctx-sub">动态防爆红线 / KV 前缀命中</div>
-    </div>
-    <div class="card">
-      <div class="card-tag">//04</div>
-      <div class="card-label">🚀 MTP 投机采纳率</div>
-      <div class="card-value" id="c-mtp" style="color:var(--accent-purple);">-</div>
-      <div class="card-sub" id="c-mtp-sub">来自 /metrics 统计</div>
-    </div>
-    <div class="card">
-      <div class="card-tag">//05</div>
-      <div class="card-label">🚦 准入队列与防霸槽</div>
-      <div class="card-value" id="c-queue" style="color:var(--accent-orange);">0 等待</div>
-      <div class="card-sub" id="c-queue-sub">持槽: 空闲 | P2 提权 0 次</div>
-    </div>
-    <div class="card">
-      <div class="card-tag">//06</div>
-      <div class="card-label">🛡️ 裁剪与断路器</div>
-      <div class="card-value" id="c-guard" style="color:var(--accent-yellow);">0 次</div>
-      <div class="card-sub" id="c-guard-sub">裁剪节省 0 tok | 循环拦截 0</div>
-    </div>
-    <div class="card">
-      <div class="card-tag">//07</div>
-      <div class="card-label">🎮 GPU 显存 / 温度 / 功耗</div>
-      <div class="card-value" id="c-gpu" style="color:var(--accent-green);">-</div>
-      <div class="card-sub" id="c-gpu-sub">nvidia-smi 实时遥测</div>
-    </div>
-    <div class="card">
-      <div class="card-tag">//08</div>
-      <div class="card-label">🖥️ 后端引擎状态</div>
-      <div class="card-value" id="c-eng" style="color:#fff;">OFFLINE</div>
-      <div class="card-sub" id="c-eng-sub">等待引擎探测</div>
-    </div>
-  </div>
 
-  <!-- 新增：多机算力集群 Mesh 卡片 -->
-  <div class="panel">
-    <div class="panel-title">
-      <span>🌐 多机算力集群 Mesh 与代码指纹对账</span>
-      <span style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-        <span id="mesh-isolation-badge" class="badge">隔离状态检查中...</span>
-        <span id="mesh-sync-summary" class="badge">检测中...</span>
-      </span>
+    <div class="hw-strip" id="gpu-strip-panel">
+      <div class="hw-top">
+        <div class="hw-gpu-info">
+          <span class="dot dot-orange" id="gpu-dot"></span>
+          <strong>🎮 <span id="gpu-strip-name">NVIDIA GPU 实时监控</span></strong>
+          <span id="gpu-strip-meta" style="color:var(--text-muted);font-family:var(--mono);font-size:12px;">-</span>
+        </div>
+        <div class="hw-right">
+          <span style="color:#00f0ff;font-weight:700;" id="gpu-strip-vram">-</span>
+          <div class="hw-eng-box" id="hw-eng-box">
+            <span class="dot dot-red" id="hw-eng-dot"></span>
+            <span style="color:var(--text-muted);">引擎</span>
+            <strong id="c-eng" style="color:#fff;">OFFLINE</strong>
+            <span class="hw-divider">|</span>
+            <span id="c-eng-ver" style="color:#38bdf8;">v-</span>
+            <span class="hw-divider">|</span>
+            <span id="c-eng-uptime" style="color:var(--text-muted);">运行 -</span>
+          </div>
+        </div>
+      </div>
+      <div class="gpu-bar-wrap"><div class="gpu-bar-fill" id="gpu-bar-fill" style="width:0%;"></div></div>
     </div>
-    <div class="mesh-grid" id="mesh-grid"></div>
-  </div>
+  </section>
 
-  <!-- 端口矩阵 + 槽位 -->
-  <div class="two-col">
+  <!-- 区 2 · 核心推理性能区（4 张等宽卡片一行） -->
+  <section id="zone-perf" class="zone">
+    <div class="perf-grid">
+      <div class="card" id="card-prefill">
+        <div class="card-tag">//01</div>
+        <div class="card-label">⚡ Prefill 预填速度</div>
+        <div class="card-value" id="c-prefill" style="color:var(--accent);">--</div>
+        <div class="card-sub"><span id="c-prefill-sub" class="card-tip">本轮均速 -- (0次) | 峰值 --</span></div>
+      </div>
+      <div class="card" id="card-decode">
+        <div class="card-tag">//02</div>
+        <div class="card-label">🔥 Decode 吐字速度</div>
+        <div class="card-value" id="c-decode" style="color:var(--accent-green);">--</div>
+        <div class="card-sub"><span id="c-decode-sub" class="card-tip">本轮均速 -- (0次) | 峰值 --</span></div>
+      </div>
+      <div class="card" id="card-spec">
+        <div class="card-tag">//03</div>
+        <div class="card-label" id="c-spec-label">🚀 投机解码采纳率</div>
+        <div class="card-value" id="c-spec" style="color:var(--accent-purple);">-</div>
+        <div class="card-sub" id="c-spec-sub">来自 /metrics 投机草稿统计</div>
+      </div>
+      <div class="card" id="card-guard">
+        <div class="card-tag">//04</div>
+        <div class="card-label">🛡️ 缓存与安全防护</div>
+        <div class="card-value" id="c-guard" style="color:var(--accent-yellow);">KV 命中 0.0%</div>
+        <div class="card-sub" id="c-guard-sub">裁剪 0 次 (省 0 tok) | 循环拦截 0 | 补刀 0</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 区 3 · 调度、队列与槽位运行区（双栏并排） -->
+  <section id="zone-runtime" class="zone two-col">
+    <div class="panel" id="live-queue-panel">
+      <div class="panel-title">
+        <span>🚦 队列与准入调度</span>
+        <span id="live-q-summary" class="badge">同步中...</span>
+      </div>
+      <div class="adm-strip">
+        <span class="adm-kpi" style="color:var(--accent-orange);">等待: <strong id="c-queue">0</strong></span>
+        <span class="hw-divider">|</span>
+        <span class="adm-kpi">持槽: <strong id="c-queue-holder" style="color:#fff;">空闲</strong></span>
+        <span class="hw-divider">|</span>
+        <span class="adm-kpi">P2 提权: <strong id="c-queue-boosts" style="color:var(--accent-yellow);">0 次</strong></span>
+        <span class="hw-divider">|</span>
+        <span class="adm-kpi" style="color:var(--text-muted);">并发上限: <strong id="c-queue-slots" style="color:#38bdf8;">-</strong></span>
+      </div>
+      <div class="live-q-grid">
+        <div class="live-q-box">
+          <div style="font-size:11px;color:var(--text-muted);margin-bottom:6px;font-weight:600;">正在执行 (Active)</div>
+          <div id="live-active-list"><span style="color:var(--text-muted);font-size:12px;">当前空闲</span></div>
+        </div>
+        <div class="live-q-box">
+          <div style="font-size:11px;color:var(--text-muted);margin-bottom:6px;font-weight:600;">排队等待 (Waiting)</div>
+          <div id="live-waiting-list"><span style="color:#00ff9d;font-size:12px;">✅ 当前队列空闲</span></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="panel" id="slots-panel">
+      <div class="panel-title">
+        <span>🧠 实时槽位与上下文水位</span>
+        <span id="slots-ts" class="badge">探测中...</span>
+      </div>
+      <div class="slots-grid" id="slots-grid"><div style="color:var(--text-muted);font-size:12px;">暂无槽位数据</div></div>
+    </div>
+  </section>
+
+  <!-- 区 4 · 算力账本与自适应策略区（双栏并排 + 流水与热力日历） -->
+  <section id="zone-billing" class="zone">
+    <div class="two-col">
+      <div class="panel">
+        <div class="panel-title">
+          <span>💳 今日分 Key 算力账本</span>
+          <span style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <span id="hud-tier" class="badge">-</span>
+            <span id="bill-total-tag" style="font-size:11px;color:var(--accent-green);font-family:var(--mono);">-</span>
+          </span>
+        </div>
+        <div class="bill-summary-strip">
+          <span>💰 今日 <strong id="hud-today-cny" style="color:#00ff9d;">¥0.0000</strong> (<span id="hud-today-usd" style="color:#38bdf8;">$0.0000</span>) · 本月 <strong id="hud-month-cny" style="color:#00f0ff;">¥0.0000</strong></span>
+          <span style="color:var(--text-muted);">今日请求 <strong id="hud-today-calls" style="color:#fff;">0</strong> · 基准 <span id="hud-standard">DeepSeek-V4.1-Flash</span></span>
+        </div>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead><tr><th>调用方</th><th>次数</th><th>输入 / 输出 (命中)</th><th>虚拟费用 (CNY/USD)</th></tr></thead>
+            <tbody id="bill-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="panel">
+        <div class="panel-title">
+          <span>🎯 多维自适应 8 档命中分布</span>
+          <span id="auto-tier-tag" class="badge">-</span>
+        </div>
+        <div style="overflow-x:auto;">
+          <table class="auto-table">
+            <thead><tr><th>档位</th><th>effort / 思考预算</th><th>采样</th><th>命中次数</th></tr></thead>
+            <tbody id="auto-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
     <div class="panel">
-      <div class="panel-title"><span>🔌 服务端口矩阵</span><span id="ports-ts" style="font-size:11px;color:var(--text-muted);font-family:var(--mono);">-</span></div>
-      <div class="ports-grid" id="ports-grid"></div>
-    </div>
-    <div class="panel">
-      <div class="panel-title"><span>⚡ 实时槽位监控</span><span id="slots-ts" style="font-size:11px;color:var(--text-muted);font-family:var(--mono);">-</span></div>
-      <div class="slots-grid" id="slots-grid"></div>
-    </div>
-  </div>
-
-  <!-- 今日分 Key 计费与自适应分布 -->
-  <div class="two-col">
-    <div class="panel">
-      <div class="panel-title"><span>💳 今日分 Key 算力账本</span><span id="bill-total-tag" style="font-size:11px;color:var(--accent-green);font-family:var(--mono);">-</span></div>
+      <div class="panel-title"><span>📜 最近请求实时流水</span><span id="recent-tag" style="font-size:11px;color:var(--text-muted);font-family:var(--mono);">-</span></div>
       <div style="overflow-x:auto;">
         <table>
-          <thead><tr><th>调用方</th><th>次数</th><th>输入 / 输出 (命中)</th><th>虚拟费用 (CNY/USD)</th></tr></thead>
-          <tbody id="bill-tbody"></tbody>
+          <thead><tr><th>时间</th><th>调用方 / 来源</th><th>路由</th><th>档位 / 任务</th><th>输入 / 输出 (缓存)</th><th>状态</th><th>TTFT / TPS</th><th>耗时</th></tr></thead>
+          <tbody id="recent-tbody"></tbody>
         </table>
       </div>
     </div>
+
     <div class="panel">
-      <div class="panel-title"><span>🎯 多维自适应 8 档命中分布</span><span id="auto-tier-tag" style="font-size:11px;color:var(--accent);font-family:var(--mono);">-</span></div>
-      <div style="overflow-x:auto;">
-        <table class="auto-table">
-          <thead><tr><th>档位</th><th>effort / 思考预算</th><th>采样</th><th>命中次数</th></tr></thead>
-          <tbody id="auto-tbody"></tbody>
-        </table>
-      </div>
-    </div>
-  </div>
-
-  <!-- 最近请求流水 -->
-  <div class="panel">
-    <div class="panel-title"><span>📜 最近请求实时流水</span><span id="recent-tag" style="font-size:11px;color:var(--text-muted);font-family:var(--mono);">-</span></div>
-    <div style="overflow-x:auto;">
-      <table>
-        <thead><tr><th>时间</th><th>调用方 / 来源</th><th>路由</th><th>档位 / 任务</th><th>输入 / 输出 (缓存)</th><th>状态</th><th>TTFT / TPS</th><th>耗时</th></tr></thead>
-        <tbody id="recent-tbody"></tbody>
-      </table>
-    </div>
-  </div>
-
-  <!-- 月度算力热力日历 -->
-  <div class="panel">
-    <div class="panel-title">
-      <span>📅 月度算力热力日历</span>
-      <div class="heatmap-nav">
-        <div class="tab-pills">
-          <button class="tab-pill active" onclick="setMetric('tokens', this)">Tokens</button>
-          <button class="tab-pill" onclick="setMetric('calls', this)">请求数</button>
-          <button class="tab-pill" onclick="setMetric('cost', this)">虚拟价值</button>
+      <div class="panel-title">
+        <span>📅 月度算力热力日历</span>
+        <div class="heatmap-nav">
+          <div class="tab-pills">
+            <button class="tab-pill active" onclick="setMetric('tokens', this)">Tokens</button>
+            <button class="tab-pill" onclick="setMetric('calls', this)">请求数</button>
+            <button class="tab-pill" onclick="setMetric('cost', this)">虚拟价值</button>
+          </div>
+          <button class="btn-nav" onclick="shiftMonth(-1)">◀ 上月</button>
+          <span id="cal-label" style="font-family:var(--mono);font-size:12px;min-width:80px;text-align:center;">-</span>
+          <button class="btn-nav" onclick="shiftMonth(1)">下月 ▶</button>
         </div>
-        <button class="btn-nav" onclick="shiftMonth(-1)">◀ 上月</button>
-        <span id="cal-label" style="font-family:var(--mono);font-size:12px;min-width:80px;text-align:center;">-</span>
-        <button class="btn-nav" onclick="shiftMonth(1)">下月 ▶</button>
+      </div>
+      <div class="calendar-weekdays"><div>日</div><div>一</div><div>二</div><div>三</div><div>四</div><div>五</div><div>六</div></div>
+      <div class="calendar-grid" id="cal-grid"></div>
+    </div>
+  </section>
+
+  <!-- 区 5 · 集群 Mesh 与节点运维信息区（统一放底部） -->
+  <section id="zone-cluster" class="zone">
+    <div class="panel">
+      <div class="panel-title">
+        <span>🌐 多机算力集群 Mesh 与代码指纹对账</span>
+        <span style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <span id="mesh-fp-badge" class="badge badge-muted">Git - · SHA -</span>
+          <span id="mesh-isolation-badge" class="badge">隔离状态检查中...</span>
+          <span id="mesh-sync-summary" class="badge">检测中...</span>
+        </span>
+      </div>
+      <div class="mesh-grid" id="mesh-grid"></div>
+      <div class="ports-section">
+        <div class="ports-head">
+          <span>🔌 服务端口矩阵</span>
+          <span id="ports-ts" style="font-size:11px;color:var(--text-muted);font-family:var(--mono);">-</span>
+        </div>
+        <div class="ports-grid" id="ports-grid"></div>
       </div>
     </div>
-    <div class="calendar-weekdays"><div>日</div><div>一</div><div>二</div><div>三</div><div>四</div><div>五</div><div>六</div></div>
-    <div class="calendar-grid" id="cal-grid"></div>
-  </div>
+  </section>
 </div>
 
 <script>
@@ -406,6 +484,44 @@ function esc(s) {
 }
 function fmt(n) { return (Number(n) || 0).toLocaleString(); }
 function fmtCtx(n) { n = Number(n) || 0; return n > 0 ? Math.round(n / 1024) + 'K' : '-'; }
+function fmtUptime(s) {
+  s = Math.max(0, Math.floor(Number(s) || 0));
+  if (s >= 3600) return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+  if (s >= 60) return `${Math.floor(s / 60)}m ${s % 60}s`;
+  return `${s}s`;
+}
+function resolveSpecLabel(sm, modelFamily) {
+  const drafting = String((sm && sm.drafting) || '').toLowerCase();
+  if (/dflash[-_]?2/.test(drafting)) return 'DFlash-2';
+  if (/dflash/.test(drafting)) return 'DFlash';
+  if (/mtp/.test(drafting)) return 'MTP';
+  if (drafting) return String(sm.drafting);
+  if (String(modelFamily || '').toLowerCase() === 'muse_glimmer') return 'DFlash-2';
+  if (Number((sm && sm.mtp) || 0) > 0) return 'MTP';
+  return '投机解码';
+}
+function buildSpeedTooltip(kind, spd, avg, max, maxAt, samples, tokens, sec, tAvg, tMax, tSamples, tTokens) {
+  const winMin = Math.round((Number(spd.window_timeout_s) || 300) / 60);
+  const winMax = Number(spd.window_max_samples) || 20;
+  const gates = spd.min_gates || {};
+  const gateTxt = kind === 'prefill'
+    ? `门槛: prompt_eval >= ${gates.prefill_tokens || 64} tok 且 prefill >= ${gates.prefill_ms || 50}ms`
+    : `门槛: eval >= ${gates.decode_tokens || 16} tok 且 decode >= ${gates.decode_ms || 100}ms`;
+  const lines = [
+    `连贯任务窗口 (间隔 ≤${winMin} 分钟 · 最多近 ${winMax} 笔 · Token 加权平均)`,
+    `${gateTxt}`,
+  ];
+  if (samples > 0) {
+    const span = Number(spd.burst_span_s || 0).toFixed(1);
+    const idle = spd.burst_idle_s != null ? `${Number(spd.burst_idle_s).toFixed(0)}s` : '-';
+    lines.push(`本轮累计: ${fmt(tokens)} tok / ${Number(sec || 0).toFixed(2)}s (${samples} 笔) · 跨度 ${span}s · 距上次 ${idle}`);
+    lines.push(`本轮均速: ${avg != null ? avg.toFixed(1) : '--'} tok/s · 峰值: ${max != null ? max.toFixed(1) : '--'} tok/s${maxAt ? ' @ ' + maxAt : ''}`);
+  } else {
+    lines.push('本轮窗口: 暂无达标样本');
+  }
+  lines.push(`今日参考: 均速 ${tAvg != null ? tAvg.toFixed(1) : '--'} | 峰值 ${tMax != null ? tMax.toFixed(1) : '--'} | ${fmt(tSamples || 0)} 笔 | ${fmt(tTokens || 0)} tok`);
+  return lines.join('\\n');
+}
 
 function setMetric(m, el) {
   calMetric = m;
@@ -474,14 +590,21 @@ function exportStats() {
   a.click();
 }
 
-function renderMesh(mesh) {
+function renderMesh(mesh, meta) {
   const grid = document.getElementById('mesh-grid');
   const sum = document.getElementById('mesh-sync-summary');
   const hDot = document.getElementById('mesh-dot');
   const hTxt = document.getElementById('hdr-mesh');
+  const fpBadge = document.getElementById('mesh-fp-badge');
   if (!mesh || !mesh.local) return;
   const local = mesh.local;
   const peers = mesh.peers || [];
+
+  if (fpBadge) {
+    const gTxt = (local.git_commit || '-') + (local.git_dirty ? '*' : '');
+    const fam = (meta && meta.model_family) || local.model_family || '-';
+    fpBadge.innerText = `Git ${gTxt} · SHA ${local.core_sha256 || '-'} · ${fam}`;
+  }
 
   const isoBadge = document.getElementById('mesh-isolation-badge');
   if (isoBadge) {
@@ -529,6 +652,8 @@ function renderMesh(mesh) {
     const vram = n.vram_total_mb > 0 ? `${(n.vram_used_mb/1024).toFixed(1)}/${(n.vram_total_mb/1024).toFixed(1)}GB` : 'N/A';
     const brInfo = !isLocal && n.breaker ? ` · 熔断:${esc(n.breaker.state)}` : '';
     const dirtyTag = n.git_dirty ? ' <span style="color:#facc15;">(dirty)</span>' : '';
+    const decVal = Number(n.decode_tps || 0);
+    const decTxt = decVal > 0 ? `${decVal.toFixed(1)} tok/s` : '--';
     return `<div class="${cls}">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
         <strong style="color:#fff;font-size:13.5px;">${esc(n.display_name || n.node_id)}</strong>${syncTag}
@@ -536,7 +661,7 @@ function renderMesh(mesh) {
       <div class="mesh-kv">${state} · 队列: ${n.queue_length || 0}${brInfo}</div>
       <div class="mesh-kv">模型: <span style="color:#fff;">${esc(n.local_model_id || '-')}</span> (${esc(n.model_family || '-')})</div>
       <div class="mesh-kv">上下文: ${fmtCtx(n.slot_ctx)} / 红线 ${fmtCtx(n.guard_redline)} · 视觉: ${n.vision_enabled ? 'ON' : 'OFF'}</div>
-      <div class="mesh-kv">VRAM: ${vram} · Decode: ${Number(n.decode_tps || 0).toFixed(1)} tok/s</div>
+      <div class="mesh-kv">VRAM: ${vram} · Decode: <strong style="color:${isLocal ? '#00ff9d' : '#e2e8f0'};">${decTxt}</strong></div>
       <div class="mesh-kv">Git: <code>${esc(n.git_commit || '-')}</code>${dirtyTag} · SHA: <code>${esc(n.core_sha256 || '-')}</code></div>
     </div>`;
   }
@@ -595,16 +720,22 @@ function fmtAutoRowCells(sp, policy) {
   return { effortText, effortTitle, samplingText };
 }
 
-function renderLiveQueue(activeList, waitingList) {
+function renderLiveQueue(activeList, waitingList, conc) {
   const actEl = document.getElementById('live-active-list');
   const waitEl = document.getElementById('live-waiting-list');
   const sumEl = document.getElementById('live-q-summary');
   const acts = Array.isArray(activeList) ? activeList : [];
   const waits = Array.isArray(waitingList) ? waitingList : [];
+  const waitCnt = Number((conc && conc.queue_length) || waits.length || 0);
   if (sumEl) {
-    sumEl.className = waits.length > 0 ? 'badge badge-warn' : (acts.length > 0 ? 'badge badge-ok' : 'badge');
-    sumEl.innerText = `执行 ${acts.length} · 等待 ${waits.length}`;
+    sumEl.className = waitCnt > 0 ? 'badge badge-warn' : (acts.length > 0 ? 'badge badge-ok' : 'badge');
+    sumEl.innerText = `执行 ${acts.length} · 等待 ${waitCnt}`;
   }
+  document.getElementById('c-queue').innerText = `${waitCnt} 等待`;
+  const holder = conc && conc.active_holder ? `${conc.active_holder.label || conc.active_holder.key_id} (${conc.active_holder.held_s || 0}s)` : '空闲';
+  document.getElementById('c-queue-holder').innerText = holder;
+  document.getElementById('c-queue-boosts').innerText = `${(conc && conc.aging_boosts) || 0} 次`;
+  document.getElementById('c-queue-slots').innerText = `${(conc && conc.active_text) || 0} / ${(conc && conc.max_slots) || 1} 槽`;
   if (actEl) {
     actEl.innerHTML = acts.length ? acts.map(a => {
       const mtag = a.via_mesh ? '<span class="mesh-tag">[Mesh]</span>' : '';
@@ -617,6 +748,44 @@ function renderLiveQueue(activeList, waitingList) {
       return `<div class="live-q-item"><span>#${esc(w.pos)} ⏳ <span class="key-pill">${esc(w.client || '-')}</span>${mtag} [${esc(w.priority || 'P1')}]</span><span style="color:var(--text-muted);">等 ${Number(w.wait_s || 0).toFixed(1)}s · ${fmtTokCompact(w.prompt_tokens)}</span></div>`;
     }).join('') : '<span style="color:#00ff9d;font-size:12px;">✅ 当前队列空闲</span>';
   }
+}
+
+function renderSlots(conc, hitRate) {
+  const slots = (conc && conc.slots_detail) || [];
+  const slotCap = Number((conc && conc.slot_ctx) || 0);
+  const redline = Number((conc && conc.guard_threshold) || 0);
+  const tsEl = document.getElementById('slots-ts');
+  tsEl.className = conc.backend_online ? (conc.text_active > 0 ? 'badge badge-ok' : 'badge') : 'badge badge-err';
+  tsEl.innerText = conc.backend_online ? `活跃 ${conc.text_active || 0}/${conc.text_max || 1} · 上限 ${fmtCtx(slotCap)}` : '引擎离线';
+  document.getElementById('slots-grid').innerHTML = slots.length ? slots.map(s => {
+    const cap = Number(s.n_ctx || slotCap || 1);
+    const used = Number(s.n_prompt || 0);
+    const pct = Math.min(100, Math.max(0, Number(s.ctx_pct != null ? s.ctx_pct : (used / cap * 100))));
+    const rl = redline > 0 ? redline : 0;
+    const rlPct = rl > 0 ? Math.min(100, Math.max(0, rl / cap * 100)) : 0;
+    const fillCls = rlPct > 0 && pct >= rlPct ? 'crit' : (rlPct > 0 && pct >= rlPct * 0.8 ? 'warn' : '');
+    const stText = (s.stage || 'idle').toUpperCase();
+    const stBadgeCls = s.is_active ? 'badge badge-ok' : 'badge badge-muted';
+    const rlMark = rlPct > 0 ? `<div class="slot-redline-mark" style="left:${rlPct.toFixed(1)}%;" title="防爆红线 ${fmtCtx(rl)} (${rlPct.toFixed(0)}%)"></div>` : '';
+    return `<div class="slot-card">
+      <div class="slot-head">
+        <span>Slot #${esc(s.slot_num)}</span>
+        <span class="${stBadgeCls}">${esc(stText)}</span>
+      </div>
+      <div class="slot-metrics">
+        <strong style="color:#fff;">${fmt(used)} <span style="color:var(--text-muted);font-weight:400;">/ ${fmtCtx(cap)}</span></strong>
+        <span style="color:${fillCls === 'crit' ? 'var(--accent-red)' : (fillCls === 'warn' ? 'var(--accent-yellow)' : 'var(--accent)')};">${pct.toFixed(1)}%</span>
+      </div>
+      <div class="slot-bar-track">
+        <div class="slot-bar-fill ${fillCls}" style="width:${pct.toFixed(1)}%;"></div>
+        ${rlMark}
+      </div>
+      <div class="slot-foot">
+        <span>🔴 红线 ${fmtCtx(rl)}${rlPct > 0 ? ' (' + rlPct.toFixed(0) + '%)' : ''}</span>
+        <span>KV 命中 ${esc(hitRate)}%</span>
+      </div>
+    </div>`;
+  }).join('') : '<div style="color:var(--text-muted);font-size:12px;">暂无槽位数据</div>';
 }
 
 async function refreshStats() {
@@ -633,17 +802,36 @@ async function refreshStats() {
     const bt = d.billing_today || {};
     const bm = d.billing_month || {};
     const rt = d.runtime || {};
-    renderLiveQueue(d.active_requests || conc.active_requests || [], d.waiting_queue || conc.waiting_queue || []);
 
+    // 区 1: 顶栏 + 硬件与引擎合并条
     document.getElementById('hdr-model').innerText = conc.model_name || '-';
     document.getElementById('hdr-family').innerText = d.model_family || '-';
     document.getElementById('engine-dot').className = 'dot ' + (conc.backend_online ? 'dot-green' : 'dot-red');
-    document.getElementById('hud-git').innerText = (d.git_commit || '-') + (d.git_dirty ? '*' : '');
-    document.getElementById('hud-sha').innerText = d.core_sha256 || '-';
-    document.getElementById('hud-profile').innerText = d.model_family || '-';
-    document.getElementById('hud-standard').innerText = d.pricing_standard || 'DeepSeek-V4.1-Flash';
-    document.getElementById('hud-tier').innerText = d.active_tier === 'offpeak' ? '🌙 闲时半价' : '☀️ 峰时标准';
 
+    if (gpu.available) {
+      const usedG = (gpu.vram_used_mb / 1024).toFixed(1);
+      const totG = (gpu.vram_total_mb / 1024).toFixed(1);
+      const pct = Math.min(100, Math.round((gpu.vram_used_mb / Math.max(1, gpu.vram_total_mb)) * 100));
+      document.getElementById('gpu-dot').className = 'dot ' + (gpu.gpu_util > 15 ? 'dot-green' : 'dot-blue');
+      document.getElementById('gpu-strip-name').innerText = gpu.name || 'NVIDIA GPU';
+      document.getElementById('gpu-strip-meta').innerText = `算力 ${gpu.gpu_util}% · ${gpu.temp_c}°C · ${gpu.power_w}W`;
+      document.getElementById('gpu-strip-vram').innerText = `VRAM ${usedG} / ${totG} GB (${pct}%)`;
+      const fill = document.getElementById('gpu-bar-fill');
+      fill.style.width = `${pct}%`;
+      fill.className = 'gpu-bar-fill' + (pct >= 92 ? ' crit' : (pct >= 78 ? ' warn' : ''));
+    } else {
+      document.getElementById('gpu-dot').className = 'dot dot-red';
+      document.getElementById('gpu-strip-name').innerText = 'GPU 未探测';
+      document.getElementById('gpu-strip-meta').innerText = '未检测到 nvidia-smi';
+      document.getElementById('gpu-strip-vram').innerText = 'N/A';
+    }
+    const engState = conc.backend_online ? String(sm.state || 'READY').toUpperCase() : 'OFFLINE';
+    document.getElementById('hw-eng-dot').className = 'dot ' + (conc.backend_online ? (engState === 'IDLE' || engState === 'READY' ? 'dot-green' : 'dot-orange') : 'dot-red');
+    document.getElementById('c-eng').innerText = engState;
+    document.getElementById('c-eng-ver').innerText = conc.backend_online ? `v${String(sm.engine_version || '-').replace(/^v/, '')}` : '离线';
+    document.getElementById('c-eng-uptime').innerText = conc.backend_online ? `运行 ${fmtUptime(sm.uptime_s)}` : '等待启动';
+
+    // 账本聚合（供区 2 KV 命中率与区 4 账本使用）
     let tCalls = 0, tIn = 0, tOut = 0, tCac = 0, tCny = 0, tUsd = 0;
     const bRows = [];
     Object.entries(bt).forEach(([k, v]) => {
@@ -658,70 +846,54 @@ async function refreshStats() {
       const hr = v.prompt_tokens > 0 ? ((v.cached_tokens || 0) / v.prompt_tokens * 100).toFixed(1) : '0.0';
       bRows.push(`<tr><td><span class="key-pill">${esc(v.name || k)}</span></td><td><b>${fmt(v.calls)}</b></td><td>${fmt(v.prompt_tokens)} / ${fmt(v.completion_tokens)} <span style="color:#00ff9d;font-size:11px;">(${hr}%)</span></td><td style="color:#00ff9d;font-weight:700;">¥${rc.toFixed(4)} <span style="color:var(--text-muted);font-size:11px;">($${ru.toFixed(4)})</span></td></tr>`);
     });
-    document.getElementById('bill-tbody').innerHTML = bRows.length ? bRows.join('') : '<tr><td colspan="4" style="text-align:center;color:var(--text-muted);">今日暂无请求</td></tr>';
-    document.getElementById('bill-total-tag').innerText = `今日 ¥${tCny.toFixed(4)} / $${tUsd.toFixed(4)}`;
-
     const hitRate = tIn > 0 ? (tCac / tIn * 100).toFixed(1) : '0.0';
+
+    // 区 2: 性能 4 卡
+    const preLive = Number(spd.prefill_display_tps != null ? spd.prefill_display_tps : (spd.prefill_last || 0));
+    const decLive = Number(spd.decode_display_tps != null ? spd.decode_display_tps : (spd.decode_last || 0));
+    document.getElementById('c-prefill').innerText = preLive > 0 ? `${preLive.toFixed(1)} tok/s` : '--';
+    document.getElementById('c-prefill-sub').innerText =
+      `本轮均速 ${spd.prefill_avg != null ? spd.prefill_avg.toFixed(1) : '--'} (${spd.prefill_samples || 0}次) | 峰值 ${spd.prefill_max != null ? spd.prefill_max.toFixed(1) : '--'}`;
+    document.getElementById('c-prefill-sub').title = buildSpeedTooltip(
+      'prefill', spd, spd.prefill_avg, spd.prefill_max, spd.prefill_max_at,
+      spd.prefill_samples || 0, spd.prefill_tokens || 0, spd.prefill_sec || 0,
+      spd.today_prefill_avg, spd.today_prefill_max, spd.today_prefill_samples, spd.today_prefill_tokens
+    );
+
+    document.getElementById('c-decode').innerText = decLive > 0 ? `${decLive.toFixed(1)} tok/s` : '--';
+    document.getElementById('c-decode-sub').innerText =
+      `本轮均速 ${spd.decode_avg != null ? spd.decode_avg.toFixed(1) : '--'} (${spd.decode_samples || 0}次) | 峰值 ${spd.decode_max != null ? spd.decode_max.toFixed(1) : '--'}`;
+    document.getElementById('c-decode-sub').title = buildSpeedTooltip(
+      'decode', spd, spd.decode_avg, spd.decode_max, spd.decode_max_at,
+      spd.decode_samples || 0, spd.decode_tokens || 0, spd.decode_sec || 0,
+      spd.today_decode_avg, spd.today_decode_max, spd.today_decode_samples, spd.today_decode_tokens
+    );
+
+    const specLabel = resolveSpecLabel(sm, d.model_family);
+    const off = Number(sm.drafts_offered || 0), acc = Number(sm.drafts_accepted || 0);
+    document.getElementById('c-spec-label').innerText = `🚀 ${specLabel} 投机解码采纳率`;
+    document.getElementById('c-spec').innerText = off > 0 ? `${(acc / off * 100).toFixed(1)}%` : (conc.backend_online ? '待命中' : '-');
+    document.getElementById('c-spec-sub').innerText = off > 0 ? `采纳 ${fmt(acc)} / 提议 ${fmt(off)}` : `来自 /metrics ${specLabel} 草稿统计`;
+
+    const loopCnt = Number(rt.loop_soft || 0) + Number(rt.loop_hard || 0);
+    document.getElementById('c-guard').innerText = `KV 命中 ${hitRate}%`;
+    document.getElementById('c-guard-sub').innerText = `裁剪 ${fmt(rt.guard_triggers || 0)} 次 (省 ${fmt(rt.guard_saved_tokens || 0)} tok) | 循环拦截 ${fmt(loopCnt)} | 补刀 ${fmt(rt.cont_rounds || 0)}`;
+    document.getElementById('card-guard').title = `今日缓存命中 ${fmt(tCac)} / ${fmt(tIn)} tok | 上下文红线 ${fmtCtx(conc.guard_threshold)} / 单槽 ${fmtCtx(conc.slot_ctx)}`;
+
+    // 区 3: 队列与准入 + 槽位与上下文水位
+    renderLiveQueue(d.active_requests || conc.active_requests || [], d.waiting_queue || conc.waiting_queue || [], conc);
+    renderSlots(conc, hitRate);
+
+    // 区 4: 账本 + 自适应 8 档
+    document.getElementById('hud-standard').innerText = d.pricing_standard || 'DeepSeek-V4.1-Flash';
+    document.getElementById('hud-tier').innerText = d.active_tier === 'offpeak' ? '🌙 闲时半价' : '☀️ 峰时标准';
     document.getElementById('hud-today-cny').innerText = `¥${tCny.toFixed(4)}`;
     document.getElementById('hud-today-usd').innerText = `$${tUsd.toFixed(4)}`;
     document.getElementById('hud-month-cny').innerText = `¥${Number(bm.cost_cny || 0).toFixed(4)}`;
     document.getElementById('hud-today-calls').innerText = fmt(tCalls);
-    document.getElementById('hud-redline').innerText = fmtCtx(conc.guard_threshold);
-    document.getElementById('hud-slot-ctx').innerText = fmtCtx(conc.slot_ctx);
-    document.getElementById('hud-hitrate').innerText = `${hitRate}%`;
-    document.getElementById('hud-queue').innerText = String(conc.queue_length || 0);
+    document.getElementById('bill-tbody').innerHTML = bRows.length ? bRows.join('') : '<tr><td colspan="4" style="text-align:center;color:var(--text-muted);">今日暂无请求</td></tr>';
+    document.getElementById('bill-total-tag').innerText = `¥${tCny.toFixed(4)} / $${tUsd.toFixed(4)}`;
 
-    // GPU strip & card
-    if (gpu.available) {
-      const usedG = (gpu.vram_used_mb / 1024).toFixed(1);
-      const totG = (gpu.vram_total_mb / 1024).toFixed(1);
-      const pct = Math.min(100, Math.round((gpu.vram_used_mb / Math.max(1, gpu.vram_total_mb)) * 100));
-      document.getElementById('hdr-gpu').innerText = `GPU: ${usedG}/${totG}GB · ${gpu.gpu_util}% · ${gpu.temp_c}°C`;
-      document.getElementById('gpu-dot').className = 'dot ' + (gpu.gpu_util > 15 ? 'dot-green' : 'dot-blue');
-      document.getElementById('gpu-strip-name').innerText = gpu.name || 'NVIDIA GPU';
-      document.getElementById('gpu-strip-meta').innerText = `算力 ${gpu.gpu_util}% · ${gpu.temp_c}°C · ${gpu.power_w}W`;
-      document.getElementById('gpu-strip-vram').innerText = `${usedG} / ${totG} GB (${pct}%)`;
-      const fill = document.getElementById('gpu-bar-fill');
-      fill.style.width = `${pct}%`;
-      fill.className = 'gpu-bar-fill' + (pct >= 92 ? ' crit' : (pct >= 78 ? ' warn' : ''));
-      document.getElementById('c-gpu').innerText = `${usedG}/${totG} GB`;
-      document.getElementById('c-gpu-sub').innerText = `${gpu.name} · ${gpu.gpu_util}% · ${gpu.temp_c}°C · ${gpu.power_w}W`;
-    } else {
-      document.getElementById('hdr-gpu').innerText = 'GPU: 未探测';
-      document.getElementById('c-gpu').innerText = 'N/A';
-      document.getElementById('c-gpu-sub').innerText = '未检测到 nvidia-smi';
-    }
-
-    // 8 Cards
-    const preLive = sm.prefill_tok_s || spd.prefill_last || 0;
-    const decLive = sm.decode_tok_s || spd.decode_last || 0;
-    document.getElementById('c-prefill').innerText = preLive ? `${Number(preLive).toFixed(1)} tok/s` : '--';
-    document.getElementById('c-prefill-sub').innerText = `今日均速 ${spd.prefill_avg != null ? spd.prefill_avg.toFixed(1) : '--'} | 峰值 ${spd.prefill_max != null ? spd.prefill_max.toFixed(1) : '--'}`;
-    document.getElementById('c-decode').innerText = decLive ? `${Number(decLive).toFixed(1)} tok/s` : '--';
-    document.getElementById('c-decode-sub').innerText = `今日均速 ${spd.decode_avg != null ? spd.decode_avg.toFixed(1) : '--'} | 峰值 ${spd.decode_max != null ? spd.decode_max.toFixed(1) : '--'}`;
-    document.getElementById('c-ctx').innerText = `${fmt(conc.active_prompt_tokens || 0)} / ${fmtCtx(conc.slot_ctx)}`;
-    document.getElementById('c-ctx-sub').innerText = `红线 ${fmtCtx(conc.guard_threshold)} · KV 命中率 ${hitRate}%`;
-
-    const off = sm.drafts_offered || 0, acc = sm.drafts_accepted || 0;
-    document.getElementById('c-mtp').innerText = off > 0 ? `${(acc / off * 100).toFixed(1)}%` : (conc.backend_online ? '待命中' : '-');
-    document.getElementById('c-mtp-sub').innerText = off > 0 ? `采纳 ${fmt(acc)} / 提议 ${fmt(off)}` : '来自 /metrics 投机草稿统计';
-
-    document.getElementById('c-queue').innerText = `${conc.queue_length || 0} 等待`;
-    const holder = conc.active_holder ? `${conc.active_holder.label || conc.active_holder.key_id} (${conc.active_holder.held_s || 0}s)` : '空闲';
-    document.getElementById('c-queue-sub').innerText = `持槽: ${holder} | P2 提权 ${conc.aging_boosts || 0} 次`;
-
-    document.getElementById('c-guard').innerText = `${fmt(rt.guard_triggers || 0)} 次`;
-    document.getElementById('c-guard-sub').innerText = `节省 ${fmt(rt.guard_saved_tokens || 0)} tok | 循环拦截 ${fmt((rt.loop_soft || 0) + (rt.loop_hard || 0))} | 补刀 ${fmt(rt.cont_rounds || 0)}`;
-
-    document.getElementById('c-eng').innerText = conc.backend_online ? (sm.state || 'READY').toUpperCase() : 'OFFLINE';
-    document.getElementById('c-eng-sub').innerText = conc.backend_online ? `版本 ${sm.engine_version || '-'} | 运行 ${sm.uptime_s || 0}s` : '后端引擎离线';
-
-    // Slots
-    const slots = conc.slots_detail || [];
-    document.getElementById('slots-ts').innerText = conc.backend_online ? `活跃 ${conc.text_active || 0}/${conc.text_max || 1}` : '离线';
-    document.getElementById('slots-grid').innerHTML = slots.length ? slots.map(s => `<div class="slot-card"><div style="display:flex;justify-content:space-between;font-weight:700;font-size:12px;"><span>Slot #${s.slot_num}</span><span style="color:${s.is_active ? '#00ff9d' : '#94a3b8'};">${esc((s.stage||'idle').toUpperCase())}</span></div><div style="font-size:11px;color:var(--text-muted);font-family:var(--mono);margin-top:4px;">Prompt ${fmt(s.n_prompt)} / ${fmtCtx(s.n_ctx)} (${s.ctx_pct||0}%)</div><div class="gpu-bar-wrap"><div class="gpu-bar-fill" style="width:${Math.min(100, s.ctx_pct||0)}%;"></div></div></div>`).join('') : '<div style="color:var(--text-muted);font-size:12px;">暂无槽位数据</div>';
-
-    // Auto spec table
     const aspec = d.auto_spec || {};
     const acounts = d.auto_counts || {};
     const ppolicy = d.profile_policy || {};
@@ -735,7 +907,6 @@ async function refreshStats() {
       return `<tr style="${cnt ? '' : 'opacity:0.65;'}"><td title="${esc(k)}">${esc(TASK_LABELS[k] || k)}</td><td${tAttr}>${esc(cell.effortText)}</td><td class="auto-sampling">${esc(cell.samplingText)}</td><td style="color:${cnt ? '#00f0ff' : 'var(--text-muted)'};font-weight:700;">${cnt}</td></tr>`;
     }).join('');
 
-    // Recent table
     const rec = d.recent_requests || [];
     document.getElementById('recent-tag').innerText = `最近 ${rec.length} 条`;
     document.getElementById('recent-tbody').innerHTML = rec.length ? rec.map(r => {
@@ -743,7 +914,8 @@ async function refreshStats() {
       return `<tr><td>${esc(r.t || '-')}</td><td><span class="key-pill">${esc(r.client_name || r.key || '-')}</span></td><td>${esc(r.route || 'local')}</td><td title="${esc(r.task || '')}">${esc(fmtTask(r.task))}</td><td>${fmt(r.prompt_tokens)} / ${fmt(r.completion_tokens)} (${hr})</td><td>${r.trimmed ? '✂️ 裁剪' : (r.status || 'OK')}</td><td>${esc(r.ttft || '-')} / ${esc(r.tps || '-')}</td><td>${r.ms || 0}ms</td></tr>`;
     }).join('') : '<tr><td colspan="8" style="text-align:center;color:var(--text-muted);">暂无请求记录</td></tr>';
 
-    if (d.mesh) renderMesh(d.mesh);
+    // 区 5: 集群 Mesh + 热力日历
+    if (d.mesh) renderMesh(d.mesh, d);
     renderCalendar(d.billing_all || {});
   } catch (e) { console.error(e); }
 }
@@ -754,7 +926,12 @@ async function refreshPorts() {
     if (!res.ok) return;
     const d = await res.json();
     document.getElementById('ports-ts').innerText = '更新于 ' + new Date().toLocaleTimeString();
-    document.getElementById('ports-grid').innerHTML = (d.ports || []).map(p => `<div class="port-box"><div style="font-size:13px;font-weight:700;">${p.online ? '🟢' : '🔴'} ${esc(p.port)} <span style="font-size:11px;color:var(--text-muted);font-weight:400;">${esc(p.name)}</span></div><div style="font-size:11px;color:var(--text-muted);margin-top:3px;">${esc(p.role || '')}</div><div style="font-size:10.5px;color:#38bdf8;font-family:var(--mono);margin-top:3px;">${esc(p.endpoint || '')}</div></div>`).join('');
+    document.getElementById('ports-grid').innerHTML = (d.ports || []).map(p =>
+      `<div class="port-box">
+        <div><span style="font-size:13px;font-weight:700;">${p.online ? '🟢' : '🔴'} ${esc(p.port)}</span> <span style="font-size:11.5px;color:#fff;font-weight:600;margin-left:4px;">${esc(p.name)}</span><div style="font-size:11px;color:var(--text-muted);margin-top:2px;">${esc(p.role || '')}</div></div>
+        <div class="port-url">${esc(p.endpoint || '')}</div>
+      </div>`
+    ).join('');
   } catch (e) {}
 }
 
