@@ -375,7 +375,7 @@
       "display_name": "Muse-Glimmer 家族",
       "match_patterns": ["muse[-_]?glimmer", "glimmer"],
       "effort_levels": ["low", "medium", "high", "xhigh"],
-      "default_reasoning_effort": "high",
+      "default_reasoning_effort": "medium",
       "effort_map": {
         "none": "low",
         "off": "low",
@@ -390,6 +390,7 @@
       "forced_thinking": true,
       "disable_thinking_budget": true,
       "lock_session_effort": true,
+      "lock_initial_effort": "medium",
       "capability_tags": ["reasoning", "tools", "code", "zh", "vision"],
       "sampling": {
         "temperature": 1.0,

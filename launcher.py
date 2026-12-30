@@ -1597,6 +1597,48 @@ def _wait_backend_ready(port, ready_paths=None, timeout_s=120, proc=None):
     return "timeout"
 
 
+BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
+
+
+def _calc_engine_affinity_mask(reserve_cores=2, ncpu=None):
+    """计算推理引擎 CPU 亲和掩码：留出最后 reserve_cores 颗逻辑核给系统与前台。"""
+    total = int(ncpu if ncpu is not None else (os.cpu_count() or 1))
+    res = max(0, int(reserve_cores or 0))
+    if res <= 0 or total <= 2 or res >= total:
+        return (1 << max(1, total)) - 1, max(1, total), max(1, total)
+    keep = max(1, total - res)
+    return (1 << keep) - 1, keep, total
+
+
+def _apply_engine_process_limits(proc, low_priority=True, reserve_cores=2, theme_mode=None):
+    """在 Windows 下将引擎进程设为 BELOW_NORMAL 并绑核，子进程将继承优先级与亲和性。"""
+    if os.name != "nt":
+        return
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k32.SetPriorityClass.restype = wintypes.BOOL
+    k32.SetProcessAffinityMask.argtypes = [wintypes.HANDLE, ctypes.c_size_t]
+    k32.SetProcessAffinityMask.restype = wintypes.BOOL
+    handle = getattr(proc, "_handle", None)
+    if not handle:
+        return
+    parts = []
+    if low_priority:
+        if k32.SetPriorityClass(handle, BELOW_NORMAL_PRIORITY_CLASS):
+            parts.append("priority=BELOW_NORMAL")
+        else:
+            parts.append(f"priority_err={ctypes.get_last_error()}")
+    mask, keep, total = _calc_engine_affinity_mask(reserve_cores)
+    if keep < total:
+        if k32.SetProcessAffinityMask(handle, mask):
+            parts.append(f"affinity=0x{mask:02x} ({keep}/{total} cores)")
+        else:
+            parts.append(f"affinity_err={ctypes.get_last_error()}")
+    if parts:
+        log_stage("调度", f"[launcher] {' '.join(parts)}", "info", theme_mode)
+
+
 def start_backend(node_cfg, cfg_path=None, mock=False, ctx_override=0, theme_mode=None):
     net = node_cfg.get("network") or {}
     port = int(net.get("backend_port", 8083))
@@ -1611,12 +1653,18 @@ def start_backend(node_cfg, cfg_path=None, mock=False, ctx_override=0, theme_mod
         log_stage("引擎", f"engine.mode={spec['mode']} 未配置启动命令 cmd，跳过自动拉起", "warn", theme_mode)
         return None
     log_stage("引擎", f"正在启动 [{spec['mode']}] :{port} ...", "info", theme_mode)
+    eng = node_cfg.get("engine") or {}
+    low_prio = bool(eng.get("low_priority", True))
+    reserve_cores = int(eng.get("reserve_cores", 2))
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    if low_prio and os.name == "nt":
+        flags |= BELOW_NORMAL_PRIORITY_CLASS
     proc = subprocess.Popen(
         spec["cmd"], cwd=spec["cwd"], env=spec["env"],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, encoding="utf-8", errors="replace", creationflags=flags,
     )
+    _apply_engine_process_limits(proc, low_priority=low_prio, reserve_cores=reserve_cores, theme_mode=theme_mode)
     g_child_procs.append(proc)
     fwd = EngineLogForwarder(proc, prefix=f"{port}_{spec['mode']}_")
     g_log_forwarders.append(fwd)

@@ -1405,7 +1405,7 @@ class ConcurrencyQueue:
                     p_ms = float(r.get("prompt_ms") or 0.0)
                     d_ms = float(r.get("decode_ms") or 0.0)
                     if p_ms > 0 or d_ms > 0:
-                        return {
+                        out_t_d = {
                             "source": "metrics",
                             "prompt_eval_tokens": p_eval,
                             "prefill_ms": p_ms,
@@ -1414,6 +1414,11 @@ class ConcurrencyQueue:
                             "cached_tokens": reused,
                             "prompt_tokens": eff_pt,
                         }
+                        if r.get("drafts_offered") is not None:
+                            out_t_d["drafts_offered"] = int(r.get("drafts_offered") or 0)
+                        if r.get("drafts_accepted") is not None:
+                            out_t_d["drafts_accepted"] = int(r.get("drafts_accepted") or 0)
+                        return out_t_d
         except Exception:
             pass
         try:
@@ -1806,29 +1811,35 @@ class PrefixDiagnostics:
                 hi = mid - 1
         return lo
 
-    def fingerprint(self, body, sid, path):
+    def fingerprint(self, body, sid, path, effort=""):
         if not isinstance(body, dict):
             return "", False
         msgs = body.get("messages") or body.get("input") or []
         if not isinstance(msgs, list) or not msgs:
             return "", False
+        eff = str(effort or "").strip()
         tools_txt = json.dumps(body.get("tools") or "", ensure_ascii=False)
         sys_extra = str(body.get("system") or body.get("instructions") or "")
         parts = [json.dumps(m, ensure_ascii=False) for m in msgs]
-        all_txt = tools_txt + "\x00" + sys_extra + "\x00" + "\x00".join(parts)
+        # 纳入实际生效的 reasoning_effort，防止 System Header 切换时指纹漏报
+        all_txt = f"eff={eff}\x00" + tools_txt + "\x00" + sys_extra + "\x00" + "\x00".join(parts)
         h = hashlib.sha1(all_txt.encode("utf-8", "replace")).hexdigest()[:8]
         key = (sid, path)
         now = time.monotonic()
         diverged = False
-        detail = f"all={h} n={len(msgs)}"
+        detail = f"all={h} eff={eff or '-'} n={len(msgs)}"
         with self._lock:
             prev = self._prev_fp.get(key)
-            self._prev_fp[key] = (all_txt, now)
+            self._prev_fp[key] = (all_txt, now, eff)
             if len(self._prev_fp) > self.keep:
                 for k, _ in sorted(self._prev_fp.items(), key=lambda kv: kv[1][1])[:-self.keep]:
                     self._prev_fp.pop(k, None)
         if prev is not None:
             old_txt = prev[0]
+            old_eff = prev[2] if len(prev) >= 3 else ""
+            if old_eff != eff:
+                diverged = True
+                detail += f" effort_changed:{old_eff or '-'}->{eff or '-'}"
             lcp = self._common_prefix_len(old_txt, all_txt)
             if lcp < len(old_txt) * 0.9:
                 diverged = True
@@ -1902,7 +1913,7 @@ TASK_ALIAS = {
 
 
 class DifficultyEngine:
-    def __init__(self, profile, profiles_doc, sticky_enabled=None, sticky_ttl_s=3600, conv_max=256):
+    def __init__(self, profile, profiles_doc, sticky_enabled=None, sticky_ttl_s=86400, conv_max=256):
         self.profile = profile or {}
         self.profiles_doc = profiles_doc or {}
         self.virtual_profiles = self.profiles_doc.get("virtual_profiles") or {}
@@ -1923,11 +1934,13 @@ class DifficultyEngine:
             float(row.get("presence_penalty", 0.3)),
         )
 
-    def _sticky(self, sid, effort, budget, lock_mode=False, msg_count=0, default_effort="high"):
+    def _sticky(self, sid, effort, budget, lock_mode=False, msg_count=0, default_effort="high", initial_effort=""):
         if lock_mode:
-            anchor = msg_count >= 4
+            fixed_init = str(initial_effort or "").strip().lower()
+            anchor = bool(fixed_init) or (msg_count >= 4)
+            anchor_val = fixed_init or default_effort
             if not self.sticky_enabled or not sid or sid == "-":
-                return (default_effort, 0, True) if anchor else (effort, 0, False)
+                return (anchor_val, 0, True) if anchor else (effort, 0, False)
             now = time.time()
             with self._lock:
                 for k in [k for k, v in self._conv_effort.items() if now - v[2] > self.sticky_ttl_s]:
@@ -1939,7 +1952,7 @@ class DifficultyEngine:
                 if prev:
                     self._conv_effort[sid] = (prev[0], 0, now)
                     return prev[0], 0, True
-                chosen = default_effort if anchor else effort
+                chosen = anchor_val if anchor else effort
                 self._conv_effort[sid] = (chosen, 0, now)
                 return chosen, 0, anchor
         if not self.sticky_enabled or not sid or sid == "-":
@@ -2141,6 +2154,7 @@ class DifficultyEngine:
         no_thinking_budget = bool(self.profile.get("disable_thinking_budget") or forced_thinking)
         meta["no_thinking_budget"] = no_thinking_budget
         lock_effort = bool(self.profile.get("lock_session_effort"))
+        lock_initial_effort = str(self.profile.get("lock_initial_effort") or "").strip().lower()
         default_effort = str(self.profile.get("default_reasoning_effort") or "").strip().lower() or "high"
         sampling_cfg = self.profile.get("sampling") if isinstance(self.profile.get("sampling"), dict) else {}
         drop_top_k = bool(sampling_cfg.get("drop_top_k"))
@@ -2237,9 +2251,10 @@ class DifficultyEngine:
                     lock_mode=lock_effort,
                     msg_count=len(msgs),
                     default_effort=default_effort,
+                    initial_effort=lock_initial_effort,
                 )
                 meta["sticky"] = stuck
-                if lock_effort and stuck and not prev_known and len(msgs) >= 4:
+                if lock_effort and stuck and not prev_known and (lock_initial_effort or len(msgs) >= 4):
                     meta["reason"] = f"多轮缓存锚定({dyn_ef})"
             dyn_ef = cm.normalize_effort_for_profile(dyn_ef, self.profile) or (default_effort if forced_thinking else dyn_ef)
             _ef0, _bg0, tp, top_p, pp = self._get_spec(dyn_label)
@@ -3602,7 +3617,7 @@ def _normalize_response_timings(timings):
     d_ms = float(timings.get("predicted_ms") or 0.0)
     if p_ms <= 0 and d_ms <= 0:
         return None
-    return {
+    out_t_d = {
         "source": "response_timings",
         "prompt_eval_tokens": max(0, int(p_n or 0)),
         "prefill_ms": max(0.0, p_ms),
@@ -3610,6 +3625,15 @@ def _normalize_response_timings(timings):
         "decode_ms": max(0.0, d_ms),
         "cached_tokens": max(0, int(timings.get("cache_n") or 0)),
     }
+    if timings.get("drafts_offered") is not None:
+        out_t_d["drafts_offered"] = int(timings.get("drafts_offered") or 0)
+    elif timings.get("draft_n") is not None:
+        out_t_d["drafts_offered"] = int(timings.get("draft_n") or 0)
+    if timings.get("drafts_accepted") is not None:
+        out_t_d["drafts_accepted"] = int(timings.get("drafts_accepted") or 0)
+    elif timings.get("draft_accepted") is not None:
+        out_t_d["drafts_accepted"] = int(timings.get("draft_accepted") or 0)
+    return out_t_d
 
 
 def _extract_timings_from_sse_event(evt_bytes):
@@ -4364,14 +4388,21 @@ class StrataGatewayServer(ExclusiveThreadingHTTPServer):
     def record_request_speed(self, model="", p_tok=0, cac_tok=0, c_tok=0,
                              ttft_ms=None, dec_wall_s=None, has_img=False,
                              response_timings=None, t_up=0.0,
-                             allow_backend_poll=True, usage_has_compl=True):
+                             allow_backend_poll=True, usage_has_compl=True, log_ctx=None):
         """统一采集并按门槛记录 Prefill/Decode 速度，返回用于流水展示的 (ttft_ms, decode_tps)。"""
         eng = _normalize_response_timings(response_timings)
-        if eng is None and allow_backend_poll:
-            eng = self.queue.fetch_request_timings(
+        if (eng is None or eng.get("drafts_offered") is None) and allow_backend_poll:
+            polled = self.queue.fetch_request_timings(
                 t_up=t_up, expect_prompt=int(p_tok or 0), expect_output=int(c_tok or 0),
                 expect_cached=int(cac_tok or 0), has_images=bool(has_img),
             )
+            if eng is None:
+                eng = polled
+            elif polled is not None:
+                if polled.get("drafts_offered") is not None:
+                    eng["drafts_offered"] = polled["drafts_offered"]
+                if polled.get("drafts_accepted") is not None:
+                    eng["drafts_accepted"] = polled["drafts_accepted"]
         pre_tok = 0
         pre_sec = 0.0
         dec_tok = 0
@@ -4392,6 +4423,7 @@ class StrataGatewayServer(ExclusiveThreadingHTTPServer):
                 dec_tok = int(c_tok)
                 dec_sec = float(dec_wall_s)
         # 图像编码会显著拉长 prompt_ms，避免污染纯文本 Prefill 速度统计
+        raw_pre_tok, raw_pre_sec = pre_tok, pre_sec
         if has_img:
             pre_tok = 0
             pre_sec = 0.0
@@ -4402,6 +4434,28 @@ class StrataGatewayServer(ExclusiveThreadingHTTPServer):
         )
         valid_dec = self.speed._valid_sample("decode", dec_tok, dec_sec)
         disp_tps = valid_dec[2] if valid_dec is not None else 0.0
+        if isinstance(log_ctx, dict):
+            eff_pt = max(int(p_tok or 0), int(eng.get("prompt_tokens") or 0) if eng else 0)
+            eff_cac = int(eng.get("cached_tokens") if (eng and eng.get("cached_tokens") is not None) else (cac_tok or 0))
+            pf_tps = (raw_pre_tok / raw_pre_sec) if (raw_pre_tok > 0 and raw_pre_sec > 0) else 0.0
+            dec_tps = (dec_tok / dec_sec) if (dec_tok > 0 and dec_sec > 0) else 0.0
+            cac_pct = (eff_cac * 100.0 / eff_pt) if eff_pt > 0 else 0.0
+            d_off = eng.get("drafts_offered") if eng else None
+            d_acc = eng.get("drafts_accepted") if eng else None
+            draft_s = (
+                f"{int(d_acc)}/{int(d_off)}({int(d_acc) * 100.0 / int(d_off):.1f}%)"
+                if (d_off is not None and d_acc is not None and int(d_off) > 0) else "-"
+            )
+            LOG.write_line(
+                "gateway",
+                f"[DONE] sid={log_ctx.get('sid', '-')} proto={log_ctx.get('proto', '-')} "
+                f"task={log_ctx.get('task', '-')} effort={log_ctx.get('effort') or '-'} "
+                f"cached={eff_cac}/{eff_pt}({cac_pct:.1f}%) "
+                f"pf={raw_pre_tok}@{pf_tps:.1f}{' (img)' if has_img else ''} "
+                f"dec={dec_tok}@{dec_tps:.1f} draft={draft_s} "
+                f"ttft={eff_ttft_ms if eff_ttft_ms is not None else '-'}ms "
+                f"ms={log_ctx.get('ms', 0)} status={log_ctx.get('status', 'OK')}",
+            )
         return eff_ttft_ms, disp_tps
 
     def record_recent(self, entry):
@@ -5071,7 +5125,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
             f"strip_bg={bool(adapt_meta.get('budget_stripped'))}",
         )
 
-        fp_info, _div = srv.prefix_diag.fingerprint(body, upstream_sid, target_path)
+        fp_info, _div = srv.prefix_diag.fingerprint(body, upstream_sid, target_path, effort=str(adapt_meta.get("effort") or ""))
         has_tools = bool(body.get("tools"))
         send_bytes = json.dumps(body, ensure_ascii=False).encode("utf-8")
 
@@ -5240,6 +5294,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     srv.billing.record(bill_key, kname, bill_p, c_tok, cached_tok=bill_c, images=1 if has_img else 0, bucket_key=bill_bucket, origin_ip_tag=origin_ip_tag)
                     # Decode 速度只统计纯净主流式阶段，绝不被补刀耗时污染；不硬钳 0.05s 避免制造假峰值
                     dec_wall_s = (t_stream_end - (t_up + ((ttft_ms or 0) / 1000.0))) if ttft_ms is not None else None
+                    status_str = f"OK(cont={cont_rounds})" if cont_rounds else ("ABORT" if st_res["aborted"] else "OK")
                     eff_ttft_ms, tps = srv.record_request_speed(
                         model=active_model,
                         p_tok=p_tok, cac_tok=cac_tok, c_tok=main_compl_t,
@@ -5247,8 +5302,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
                         response_timings=st_res.get("timings"), t_up=t_up,
                         allow_backend_poll=(cont_rounds == 0 and not st_res["aborted"]),
                         usage_has_compl=bool(st_res.get("usage_has_compl", False)),
+                        log_ctx={"sid": upstream_sid, "proto": eff_proto, "task": task_label, "effort": adapt_meta.get("effort"), "ms": tot_ms, "status": status_str},
                     )
-                    status_str = f"OK(cont={cont_rounds})" if cont_rounds else ("ABORT" if st_res["aborted"] else "OK")
                     srv.record_recent({"t": time.strftime("%H:%M:%S"), "key": bill_key, "client_name": kname, "route": "local", "task": task_label, "prompt_tokens": p_tok, "completion_tokens": c_tok, "cached_tokens": cac_tok, "trimmed": guard_triggered, "ttft": f"{eff_ttft_ms}ms" if eff_ttft_ms is not None else "-", "tps": f"{tps:.1f}" if tps else "-", "ms": tot_ms, "status": status_str})
                 else:
                     ttft_ms = None
@@ -5313,6 +5368,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                         response_timings=stream_timings, t_up=t_up,
                         allow_backend_poll=(not client_gone[0]),
                         usage_has_compl=(c_tok > 0),
+                        log_ctx={"sid": upstream_sid, "proto": eff_proto, "task": task_label, "effort": adapt_meta.get("effort"), "ms": tot_ms, "status": "OK"},
                     )
                     srv.record_recent({"t": time.strftime("%H:%M:%S"), "key": bill_key, "client_name": kname, "route": "local", "task": task_label, "prompt_tokens": p_tok, "completion_tokens": c_tok, "cached_tokens": cac_tok, "trimmed": guard_triggered, "ttft": f"{eff_ttft_ms}ms" if eff_ttft_ms is not None else "-", "tps": f"{tps:.1f}" if tps else "-", "ms": tot_ms, "status": "OK"})
             else:
@@ -5390,6 +5446,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                         response_timings=main_resp_timings, t_up=t_up,
                         allow_backend_poll=(cont_rounds == 0),
                         usage_has_compl=bool(main_c0 or c_tok),
+                        log_ctx={"sid": upstream_sid, "proto": eff_proto, "task": task_label, "effort": adapt_meta.get("effort"), "ms": tot_ms, "status": f"OK(cont={cont_rounds})" if cont_rounds else "OK"},
                     )
                     srv.record_recent({"t": time.strftime("%H:%M:%S"), "key": bill_key, "client_name": kname, "route": "local", "task": task_label, "prompt_tokens": p_tok, "completion_tokens": c_tok, "cached_tokens": cac_tok, "trimmed": guard_triggered, "ttft": f"{eff_ttft_ms}ms" if eff_ttft_ms is not None else "-", "tps": f"{tps:.1f}" if tps else "-", "ms": tot_ms, "status": f"OK(cont={cont_rounds})" if cont_rounds else "OK"})
                 if translated_from == "anthropic":
