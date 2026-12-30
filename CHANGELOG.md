@@ -5,3 +5,4 @@
 2026-12-30 v1.1.3 - fix(gateway): retry /metrics once after 60ms so [DONE] reliably logs DFlash draft acceptance
 2026-12-30 v1.1.4 - fix(gateway): retry /metrics poll when first hit fell back to status_last_timings without draft counts
 2026-12-30 v1.1.5 - fix(gateway): parse draft_n_accepted from response timings so [DONE] logs DFlash acceptance accurately
+2026-12-30 v1.2.0 - feat(gateway,dashboard): API channel isolation (self/local-game/rental), rental guardrails and split billing

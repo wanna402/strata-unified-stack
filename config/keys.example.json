@@ -1,5 +1,21 @@
 {
   "_comment": "复制为 config/keys.local.json 并按实际客户端配置 API Key 与额度；该文件不进 Git",
+  "_rental": {
+    "rental_enabled": true,
+    "rpm_limit": 20,
+    "max_tokens_cap": 2048,
+    "paused_message": "当前算力未开放出租"
+  },
+  "_rental_keys": [
+    {
+      "key": "sk-rent-CARD_EXAMPLE_CHANGE_ME",
+      "rental_id": "card01",
+      "name": "租用卡密示例(默认禁用)",
+      "enabled": false,
+      "rpm": 20,
+      "max_tokens_cap": 2048
+    }
+  ],
   "admin": {
     "name": "Admin 主控",
     "enabled": true,
@@ -10,7 +26,26 @@
   "sk-local-demo": {
     "name": "示例客户端",
     "enabled": true,
+    "channel": "self",
     "priority": 1,
     "detect_ua": true
+  },
+  "sk-game-CHANGE_ME_RANDOM": {
+    "name": "本地游戏专用",
+    "enabled": true,
+    "channel": "local-game",
+    "priority": 1,
+    "quota_cny": 0,
+    "rpm": 0
+  },
+  "sk-rent-CHANGE_ME_RANDOM": {
+    "name": "算力租用默认",
+    "enabled": true,
+    "channel": "rental",
+    "rental_id": "default",
+    "priority": 2,
+    "rpm": 20,
+    "max_tokens_cap": 2048,
+    "quota_cny": 0
   }
 }

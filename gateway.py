@@ -13,6 +13,7 @@ Strata 统一核心网关 (gateway.py · 默认 :8081 -> 后端 :8083 · 纯标�
 
 import argparse
 import atexit
+import collections
 import copy
 import datetime
 import difflib
@@ -510,6 +511,12 @@ class KeyManager:
         self._lock = threading.Lock()
         self._mtime = -1.0
         self._keys = {}
+        self._rental_cfg = {
+            "rental_enabled": True,
+            "rpm_limit": 20,
+            "max_tokens_cap": 2048,
+            "paused_message": "当前算力未开放出租",
+        }
         self.reload()
 
     def reload(self):
@@ -521,16 +528,62 @@ class KeyManager:
             if mt == self._mtime:
                 return
             data = {}
+            rental_cfg = {
+                "rental_enabled": True,
+                "rpm_limit": 20,
+                "max_tokens_cap": 2048,
+                "paused_message": "当前算力未开放出租",
+            }
             if mt >= 0:
                 try:
                     with open(self.path, "r", encoding="utf-8-sig") as f:
                         loaded = json.load(f)
                     if isinstance(loaded, dict):
-                        data = {k: v for k, v in loaded.items() if k != "_comment" and isinstance(v, dict)}
+                        raw_rent = loaded.get("_rental")
+                        if isinstance(raw_rent, dict):
+                            if "rental_enabled" in raw_rent:
+                                rental_cfg["rental_enabled"] = bool(raw_rent.get("rental_enabled"))
+                            if raw_rent.get("rpm_limit") is not None:
+                                try:
+                                    rental_cfg["rpm_limit"] = max(0, int(raw_rent.get("rpm_limit")))
+                                except (TypeError, ValueError):
+                                    pass
+                            if raw_rent.get("max_tokens_cap") is not None:
+                                try:
+                                    rental_cfg["max_tokens_cap"] = max(0, int(raw_rent.get("max_tokens_cap")))
+                                except (TypeError, ValueError):
+                                    pass
+                            if raw_rent.get("paused_message"):
+                                rental_cfg["paused_message"] = str(raw_rent.get("paused_message"))[:120]
+                        for k, v in loaded.items():
+                            if k in ("_comment", "_rental", "_rental_keys") or not isinstance(v, dict):
+                                continue
+                            data[k] = v
+                        raw_rkeys = loaded.get("_rental_keys")
+                        if isinstance(raw_rkeys, list):
+                            for item in raw_rkeys:
+                                if not isinstance(item, dict):
+                                    continue
+                                rk = str(item.get("key") or "").strip()
+                                if not rk:
+                                    continue
+                                entry = dict(item)
+                                entry.pop("key", None)
+                                entry["channel"] = "rental"
+                                entry.setdefault("priority", 2)
+                                entry.setdefault("enabled", True)
+                                entry.setdefault("name", f"租用:{entry.get('rental_id') or 'card'}")
+                                data[rk] = entry
                 except Exception:
                     pass
             self._keys = data
+            self._rental_cfg = rental_cfg
             self._mtime = mt
+
+    def get_rental_config(self):
+        self.reload()
+        with self._lock:
+            return dict(self._rental_cfg)
 
     @classmethod
     def detect_client(cls, user_agent="", x_title="", referer="", session_hdr_name=""):
@@ -585,17 +638,93 @@ class KeyManager:
                 return True, "local", ua_label or "本机默认通道"
             return False, "", "缺少 API Key（局域网访问需携带有效 Key）"
         entry = self.get_entry(token)
-        if entry and entry.get("enabled", True):
-            name = entry.get("name", token)
-            if is_local and (entry.get("detect_ua") or token in ("local", "demo")) and ua_label:
-                name = ua_label
-            return True, token, name
+        if entry:
+            if not entry.get("enabled", True):
+                if str(entry.get("channel") or "").strip().lower() in ("rental", "local-game"):
+                    return False, token[:32], "API Key 已停用"
+            else:
+                name = entry.get("name", token)
+                if is_local and (entry.get("detect_ua") or token in ("local", "demo")) and ua_label:
+                    name = ua_label
+                return True, token, name
         if is_local:
             return True, token[:32], ua_label or token[:32]
         return False, token[:32], "API Key 无效或未启用"
 
 
-def resolve_priority(key_id="", headers=None, model_name="", key_manager=None, virtual_profiles=None):
+_VALID_CHANNELS = ("self", "local-game", "rental")
+_TRUSTED_CHANNEL_RELAY_KEYS = {"admin", "v100-32g", "sk-strata", "local"}
+_GAME_LABELS = {
+    "xiuxian": "游戏·修仙",
+    "tetris": "游戏·方块",
+}
+
+
+def _sanitize_sub_tag(raw, fallback=""):
+    s = re.sub(r"[^a-zA-Z0-9_-]", "", str(raw or "").strip()).lower()[:32]
+    return s or fallback
+
+
+def format_channel_label(channel, sub_tag=""):
+    if channel == "local-game":
+        gid = sub_tag.split(":", 1)[1] if ":" in sub_tag else ""
+        if gid in _GAME_LABELS:
+            return _GAME_LABELS[gid]
+        return f"游戏·{gid}" if gid and gid != "general" else "本地游戏"
+    if channel == "rental":
+        rid = sub_tag.split(":", 1)[1] if ":" in sub_tag else "default"
+        return "算力租用" if rid in ("", "default") else f"租用·{rid}"
+    return "自用"
+
+
+def resolve_channel(key_id="", key_entry=None, headers=None, is_mesh_verified=False, client_ip=""):
+    """解析请求业务通道，返回 (channel, sub_tag, display_label)。严格禁止 rental/local-game 越权提级到 self。"""
+    headers = headers or {}
+    entry = key_entry if isinstance(key_entry, dict) else {}
+    entry_ch = str(entry.get("channel") or "").strip().lower()
+    hdr_ch = str(headers.get("X-Client-Channel") or "").strip().lower()
+    hdr_game = _sanitize_sub_tag(headers.get("X-Game-Id"))
+    hdr_rent = _sanitize_sub_tag(headers.get("X-Rental-Id"))
+
+    if entry_ch == "rental":
+        rid = hdr_rent or _sanitize_sub_tag(entry.get("rental_id"), "default")
+        sub = f"rental:{rid}"
+        return "rental", sub, format_channel_label("rental", sub)
+
+    if entry_ch == "local-game":
+        gid = hdr_game or _sanitize_sub_tag(entry.get("game_id"), "general")
+        sub = f"local-game:{gid}"
+        return "local-game", sub, format_channel_label("local-game", sub)
+
+    can_trust_hdr = (
+        bool(is_mesh_verified)
+        or str(key_id or "").lower() in _TRUSTED_CHANNEL_RELAY_KEYS
+        or _is_local_ip(client_ip)
+    )
+    if can_trust_hdr:
+        if hdr_ch == "rental":
+            rid = hdr_rent or "default"
+            sub = f"rental:{rid}"
+            return "rental", sub, format_channel_label("rental", sub)
+        if hdr_ch in ("local-game", "game") or (hdr_game and hdr_ch != "self"):
+            gid = hdr_game or "general"
+            sub = f"local-game:{gid}"
+            return "local-game", sub, format_channel_label("local-game", sub)
+
+    return "self", "self", "自用"
+
+
+def resolve_priority(key_id="", headers=None, model_name="", key_manager=None, virtual_profiles=None, channel=""):
+    ch = str(channel or "").strip().lower()
+    if ch == "rental":
+        return 2
+    if ch == "local-game":
+        if key_manager is not None:
+            entry = key_manager.get_entry(key_id)
+            if entry and isinstance(entry.get("priority"), int) and not isinstance(entry.get("priority"), bool):
+                if entry["priority"] in (1, 2):
+                    return int(entry["priority"])
+        return 1
     headers = headers or {}
     hdr = str(headers.get("x-priority") or "").strip().lower()
     if hdr in ("high", "p0", "0"):
@@ -638,6 +767,203 @@ PRICING_TABLE = {
         "in_hit_m_usd": 0.003, "in_miss_m_usd": 0.15, "out_m_usd": 0.60, "image_each_usd": 0.0001,
     },
 }
+
+
+class SlidingWindowRateLimiter:
+    """线程安全的 60s 滑动窗口限流器（按 Key / 租户桶隔离）。"""
+
+    def __init__(self, window_s=60.0):
+        self.window_s = float(window_s)
+        self._lock = threading.Lock()
+        self._hits = {}
+
+    def allow(self, bucket_key, limit):
+        lim = int(limit or 0)
+        if lim <= 0:
+            return True, 0
+        now = time.monotonic()
+        cutoff = now - self.window_s
+        with self._lock:
+            dq = self._hits.get(bucket_key)
+            if dq is None:
+                dq = collections.deque()
+                self._hits[bucket_key] = dq
+            while dq and dq[0] <= cutoff:
+                dq.popleft()
+            if len(dq) >= lim:
+                retry = max(1, int(round(self.window_s - (now - dq[0]))))
+                return False, retry
+            dq.append(now)
+            return True, 0
+
+
+def _empty_channel_bucket():
+    return {
+        "calls": 0,
+        "calls_ok": 0,
+        "calls_failed": 0,
+        "calls_rate_limited": 0,
+        "calls_rejected": 0,
+        "prompt_tokens": 0,
+        "cached_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+        "latency_ms_sum": 0,
+        "cost_cny": 0.0,
+        "cost_usd": 0.0,
+    }
+
+
+def _add_channel_stats(dst, status, p_tok, c_tok, cac_tok, latency_ms, cost_cny, cost_usd):
+    dst["calls"] = int(dst.get("calls") or 0) + 1
+    if status == "ok":
+        dst["calls_ok"] = int(dst.get("calls_ok") or 0) + 1
+    elif status == "rate_limited":
+        dst["calls_rate_limited"] = int(dst.get("calls_rate_limited") or 0) + 1
+    elif status == "paused":
+        dst["calls_rejected"] = int(dst.get("calls_rejected") or 0) + 1
+    else:
+        dst["calls_failed"] = int(dst.get("calls_failed") or 0) + 1
+    pt = max(0, int(p_tok or 0))
+    ct = max(0, int(c_tok or 0))
+    cac = max(0, min(int(cac_tok or 0), pt))
+    dst["prompt_tokens"] = int(dst.get("prompt_tokens") or 0) + pt
+    dst["cached_tokens"] = int(dst.get("cached_tokens") or 0) + cac
+    dst["completion_tokens"] = int(dst.get("completion_tokens") or 0) + ct
+    dst["total_tokens"] = int(dst.get("total_tokens") or 0) + pt + ct
+    dst["latency_ms_sum"] = int(dst.get("latency_ms_sum") or 0) + max(0, int(latency_ms or 0))
+    dst["cost_cny"] = round(float(dst.get("cost_cny") or 0.0) + float(cost_cny or 0.0), 6)
+    dst["cost_usd"] = round(float(dst.get("cost_usd") or 0.0) + float(cost_usd or 0.0), 6)
+
+
+def _merge_channel_stats(dst, src):
+    for k in ("calls", "calls_ok", "calls_failed", "calls_rate_limited", "calls_rejected",
+              "prompt_tokens", "cached_tokens", "completion_tokens", "total_tokens", "latency_ms_sum"):
+        dst[k] = int(dst.get(k) or 0) + int(src.get(k) or 0)
+    for k in ("cost_cny", "cost_usd"):
+        dst[k] = round(float(dst.get(k) or 0.0) + float(src.get(k) or 0.0), 6)
+
+
+class ChannelBillingTracker:
+    """按业务通道（self / local-game / rental）及其子标签独立记账，5s 防抖 + 原子落盘。"""
+
+    def __init__(self, path=None, flush_s=5.0):
+        self.path = path or os.path.join(RUNTIME_DIR, "channel_billing_stats.json")
+        self.flush_s = float(flush_s)
+        self._lock = threading.Lock()
+        self._dirty = False
+        self._last_write = 0.0
+        self._data = self._load()
+        atexit.register(lambda: self.flush(force=True))
+
+    def _load(self):
+        if os.path.isfile(self.path):
+            try:
+                with open(self.path, "r", encoding="utf-8-sig") as f:
+                    d = json.load(f)
+                if isinstance(d, dict):
+                    return d
+            except Exception:
+                pass
+        return {}
+
+    def record_outcome(self, channel="self", sub_tag="self", status="ok",
+                       prompt_tok=0, completion_tok=0, cached_tok=0,
+                       latency_ms=0, cost_cny=0.0, cost_usd=0.0):
+        ch = channel if channel in _VALID_CHANNELS else "self"
+        sub = str(sub_tag or ch)
+        day = time.strftime("%Y-%m-%d")
+        with self._lock:
+            day_map = self._data.setdefault(day, {})
+            ch_rec = day_map.get(ch)
+            if not isinstance(ch_rec, dict):
+                ch_rec = _empty_channel_bucket()
+                ch_rec["sub_tags"] = {}
+                day_map[ch] = ch_rec
+            _add_channel_stats(ch_rec, status, prompt_tok, completion_tok, cached_tok, latency_ms, cost_cny, cost_usd)
+            if sub and sub != ch:
+                subs = ch_rec.setdefault("sub_tags", {})
+                sub_rec = subs.get(sub)
+                if not isinstance(sub_rec, dict):
+                    sub_rec = _empty_channel_bucket()
+                    subs[sub] = sub_rec
+                _add_channel_stats(sub_rec, status, prompt_tok, completion_tok, cached_tok, latency_ms, cost_cny, cost_usd)
+            self._dirty = True
+            self._flush_locked(force=False)
+
+    def _flush_locked(self, force=False):
+        if not self._dirty:
+            return
+        now = time.monotonic()
+        if not force and (now - self._last_write) < self.flush_s:
+            return
+        try:
+            _atomic_write_json(self.path, self._data)
+            self._dirty = False
+            self._last_write = now
+        except Exception:
+            pass
+
+    def flush(self, force=False):
+        with self._lock:
+            self._flush_locked(force=force)
+
+    @staticmethod
+    def _finalize_scope(scope_map):
+        out = {}
+        tot_tok = 0
+        for ch in _VALID_CHANNELS:
+            raw = scope_map.get(ch) or {}
+            b = _empty_channel_bucket()
+            _merge_channel_stats(b, raw)
+            b["total_tokens"] = int(b["prompt_tokens"]) + int(b["completion_tokens"])
+            tot_tok += b["total_tokens"]
+            ok_n = int(b["calls_ok"])
+            b["avg_latency_ms"] = round(b["latency_ms_sum"] / ok_n, 1) if ok_n > 0 else 0.0
+            subs_out = {}
+            raw_subs = raw.get("sub_tags") if isinstance(raw.get("sub_tags"), dict) else {}
+            for sk, sv in raw_subs.items():
+                if not isinstance(sv, dict):
+                    continue
+                sb = _empty_channel_bucket()
+                _merge_channel_stats(sb, sv)
+                sb["total_tokens"] = int(sb["prompt_tokens"]) + int(sb["completion_tokens"])
+                s_ok = int(sb["calls_ok"])
+                sb["avg_latency_ms"] = round(sb["latency_ms_sum"] / s_ok, 1) if s_ok > 0 else 0.0
+                sb["label"] = format_channel_label(ch, sk)
+                subs_out[sk] = sb
+            b["sub_tags"] = subs_out
+            out[ch] = b
+        for ch in _VALID_CHANNELS:
+            out[ch]["token_share_pct"] = round(out[ch]["total_tokens"] * 100.0 / tot_tok, 1) if tot_tok > 0 else 0.0
+        return out
+
+    def summary(self, today=None):
+        eff_today = today or time.strftime("%Y-%m-%d")
+        with self._lock:
+            snap = copy.deepcopy(self._data)
+        today_raw = snap.get(eff_today) if isinstance(snap.get(eff_today), dict) else {}
+        all_raw = {}
+        for day, day_map in snap.items():
+            if not re.match(r"^\d{4}-\d{2}-\d{2}$", str(day)) or not isinstance(day_map, dict):
+                continue
+            for ch in _VALID_CHANNELS:
+                src = day_map.get(ch)
+                if not isinstance(src, dict):
+                    continue
+                dst = all_raw.setdefault(ch, dict(_empty_channel_bucket(), sub_tags={}))
+                _merge_channel_stats(dst, src)
+                raw_subs = src.get("sub_tags") if isinstance(src.get("sub_tags"), dict) else {}
+                dst_subs = dst.setdefault("sub_tags", {})
+                for sk, sv in raw_subs.items():
+                    if not isinstance(sv, dict):
+                        continue
+                    sd = dst_subs.setdefault(sk, _empty_channel_bucket())
+                    _merge_channel_stats(sd, sv)
+        return {
+            "today": self._finalize_scope(today_raw),
+            "all_time": self._finalize_scope(all_raw),
+        }
 
 
 class BillingTracker:
@@ -4338,6 +4664,8 @@ class StrataGatewayServer(ExclusiveThreadingHTTPServer):
         self.key_manager = KeyManager(os.path.join(base_dir, "config", "keys.local.json"))
         self.gpu = GPUTelemetry()
         self.billing = BillingTracker(os.path.join(RUNTIME_DIR, "billing_stats.json"), gw.get("billing"))
+        self.channel_billing = ChannelBillingTracker(os.path.join(RUNTIME_DIR, "channel_billing_stats.json"))
+        self.channel_limiter = SlidingWindowRateLimiter(window_s=60.0)
         self.speed = SpeedTracker(os.path.join(RUNTIME_DIR, "speed_stats.json"))
         eff_max_slots, eff_max_slots_src = _resolve_max_slots(node_cfg, default=1)
         self.queue = ConcurrencyQueue(
@@ -4516,7 +4844,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
             self.send_header("Access-Control-Allow-Credentials", "true")
             self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        allow_h = "Content-Type, Authorization, x-api-key, api-key, anthropic-version, x-priority, x-task-type"
+        allow_h = "Content-Type, Authorization, x-api-key, api-key, anthropic-version, x-priority, x-task-type, x-client-channel, x-game-id, x-rental-id"
         req_h = self.headers.get("Access-Control-Request-Headers") if getattr(self, "headers", None) else None
         if req_h:
             allow_h = ", ".join(dict.fromkeys([h.strip() for h in (allow_h + "," + req_h).split(",") if h.strip()]))
@@ -4727,6 +5055,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
             bill_all = srv.billing.snapshot_all()
             m_sum = srv.billing.summary(start_date=f"{month}-01", end_date=f"{month}-31")
             tier, pmeta = srv.billing.pricing_meta()
+            ch_bill = srv.channel_billing.summary(today=today)
+            rent_cfg = srv.key_manager.get_rental_config()
             conc = srv.queue.get_dynamic_status(srv.pruning_cfg)
             sm = srv.queue.get_strata_metrics()
             spd = srv.speed.summary(today, model=conc["model_name"])
@@ -4747,7 +5077,14 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 "pending_restart": lstat["pending_restart"],
                 "pricing_standard": pmeta["standard"], "active_tier": tier,
                 "billing_today": bill_all.get(today, {}), "billing_month": m_sum,
-                "billing_all": bill_all, "speed_today": spd,
+                "billing_all": bill_all, "channel_billing": ch_bill,
+                "rental_status": {
+                    "enabled": bool(rent_cfg.get("rental_enabled", True)),
+                    "rpm_limit": int(rent_cfg.get("rpm_limit", 20)),
+                    "max_tokens_cap": int(rent_cfg.get("max_tokens_cap", 2048)),
+                    "paused_message": str(rent_cfg.get("paused_message") or "当前算力未开放出租"),
+                },
+                "speed_today": spd,
                 "gpu": srv.gpu.get_status(), "concurrency": conc,
                 "active_requests": conc.get("active_requests") or [],
                 "waiting_queue": conc.get("waiting_queue") or [],
@@ -4854,7 +5191,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
         headers.update(srv.mesh.build_outbound_headers(peer))
         if peer.get("api_key"):
             headers["Authorization"] = f"Bearer {peer['api_key']}"
-        for sh in _PASS_SESSION_HEADERS:
+        for sh in _PASS_SESSION_HEADERS + ("X-Client-Channel", "X-Game-Id", "X-Rental-Id"):
             if self.headers.get(sh):
                 headers[sh] = self.headers[sh]
         conn = resp = None
@@ -4948,6 +5285,12 @@ class GatewayHandler(BaseHTTPRequestHandler):
         # 跨机请求把账本与流水归属到来源前端，不再混进节点传输 Key 的桶
         bill_key = ident.get("bill_key") or kid
         bill_bucket = f"{origin_ip_tag}:{bill_key}"
+        client_ip_raw = self.client_address[0] if self.client_address else ""
+        key_entry = srv.key_manager.get_entry(kid)
+        channel, channel_sub, channel_label = resolve_channel(
+            key_id=kid, key_entry=key_entry, headers=self.headers,
+            is_mesh_verified=is_mesh_req, client_ip=client_ip_raw,
+        )
         # 兼容 /v1/v1/* 错误前缀
         if path.startswith("/v1/v1/"):
             path = path[3:]
@@ -4963,6 +5306,65 @@ class GatewayHandler(BaseHTTPRequestHandler):
         if not isinstance(body, dict):
             self._send_error_json(400, "Request body must be a JSON object")
             return
+
+        # 算力租用与单 Key 护栏（热加载配置，优先于对端转发与本地入队）
+        if channel == "rental":
+            rent_cfg = srv.key_manager.get_rental_config()
+            if not rent_cfg.get("rental_enabled", True):
+                tot_ms = int((time.time() - t0) * 1000)
+                srv.channel_billing.record_outcome(channel, channel_sub, status="paused", latency_ms=tot_ms)
+                srv.record_recent({"t": time.strftime("%H:%M:%S"), "key": bill_key, "client_name": kname, "channel": channel, "channel_sub": channel_sub, "channel_label": channel_label, "route": "blocked", "task": "-", "prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "trimmed": False, "ttft": "-", "tps": "-", "ms": tot_ms, "status": "PAUSED(503)"})
+                self._send_json(503, {"error": {"code": "rental_disabled", "message": rent_cfg.get("paused_message") or "当前算力未开放出租"}})
+                return
+            g_rpm = int(rent_cfg.get("rpm_limit") or 0)
+            k_rpm = int((key_entry or {}).get("rpm") or 0)
+            eff_rpm = min(g_rpm, k_rpm) if (g_rpm > 0 and k_rpm > 0) else (g_rpm or k_rpm)
+            if eff_rpm > 0:
+                ok_rl, retry_s = srv.channel_limiter.allow(f"rental:{kid}:{channel_sub}", eff_rpm)
+                if not ok_rl:
+                    tot_ms = int((time.time() - t0) * 1000)
+                    srv.channel_billing.record_outcome(channel, channel_sub, status="rate_limited", latency_ms=tot_ms)
+                    srv.record_recent({"t": time.strftime("%H:%M:%S"), "key": bill_key, "client_name": kname, "channel": channel, "channel_sub": channel_sub, "channel_label": channel_label, "route": "blocked", "task": "-", "prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "trimmed": False, "ttft": "-", "tps": "-", "ms": tot_ms, "status": "RATE_LIMIT(429)"})
+                    raw_rl = json.dumps({"error": {"code": "rate_limited", "message": f"算力租用触发限流（{eff_rpm} 次/分钟），请 {retry_s}s 后重试"}}, ensure_ascii=False).encode("utf-8")
+                    self.send_response(429)
+                    self._send_cors()
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Retry-After", str(retry_s))
+                    self.send_header("Content-Length", str(len(raw_rl)))
+                    self.end_headers()
+                    self.wfile.write(raw_rl)
+                    return
+            if path != "/v1/messages/count_tokens":
+                g_cap = int(rent_cfg.get("max_tokens_cap") or 0)
+                k_cap = int((key_entry or {}).get("max_tokens_cap") or 0)
+                eff_cap = min(g_cap, k_cap) if (g_cap > 0 and k_cap > 0) else (g_cap or k_cap)
+                if eff_cap > 0:
+                    clamped = False
+                    for tk in ("max_tokens", "max_completion_tokens", "max_output_tokens"):
+                        if tk in body and body[tk] is not None:
+                            try:
+                                tv = int(body[tk])
+                                if tv > eff_cap or tv <= 0:
+                                    body[tk] = eff_cap
+                                    clamped = True
+                            except (TypeError, ValueError):
+                                body[tk] = eff_cap
+                                clamped = True
+                    if not any(tk in body for tk in ("max_tokens", "max_completion_tokens", "max_output_tokens")):
+                        body["max_tokens"] = eff_cap
+                        clamped = True
+                    if clamped:
+                        raw_body = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        elif (key_entry or {}).get("rpm"):
+            k_rpm = int((key_entry or {}).get("rpm") or 0)
+            if k_rpm > 0:
+                ok_rl, retry_s = srv.channel_limiter.allow(f"key:{kid}", k_rpm)
+                if not ok_rl:
+                    tot_ms = int((time.time() - t0) * 1000)
+                    srv.channel_billing.record_outcome(channel, channel_sub, status="rate_limited", latency_ms=tot_ms)
+                    srv.record_recent({"t": time.strftime("%H:%M:%S"), "key": bill_key, "client_name": kname, "channel": channel, "channel_sub": channel_sub, "channel_label": channel_label, "route": "blocked", "task": "-", "prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "trimmed": False, "ttft": "-", "tps": "-", "ms": tot_ms, "status": "RATE_LIMIT(429)"})
+                    self._send_error_json(429, f"触发单 Key 限流（{k_rpm} 次/分钟），请 {retry_s}s 后重试")
+                    return
 
         # count_tokens 直通
         if path == "/v1/messages/count_tokens":
@@ -5114,7 +5516,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
             body, task_header=self.headers.get("X-Task-Type", ""),
             requested_model=req_model, key_name=kname, sid=upstream_sid, proto=eff_proto,
         )
-        prio = resolve_priority(kid, self.headers, req_model, srv.key_manager, srv.profiles_doc.get("virtual_profiles"))
+        prio = resolve_priority(kid, self.headers, req_model, srv.key_manager, srv.profiles_doc.get("virtual_profiles"), channel=channel)
 
         # 异构上下文自适应防爆修剪
         guard_triggered, guard_saved = False, 0
@@ -5219,6 +5621,9 @@ class GatewayHandler(BaseHTTPRequestHandler):
             q_meta = {
                 "client": kname,
                 "origin_ip_tag": origin_ip_tag,
+                "channel": channel,
+                "channel_sub": channel_sub,
+                "channel_label": channel_label,
                 "tier": task_label,
                 "model": body.get("model") or active_model,
                 "prompt_tokens": int(est_tok or 0),
@@ -5237,6 +5642,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     hb_thread.join(timeout=1.0)
                     hb_thread = None
                 msg = f"排队超时 ({srv.queue.queue_timeout_s:.0f}s)"
+                srv.channel_billing.record_outcome(channel, channel_sub, status="failed", latency_ms=int((time.time() - t0) * 1000))
+                srv.record_recent({"t": time.strftime("%H:%M:%S"), "key": bill_key, "client_name": kname, "channel": channel, "channel_sub": channel_sub, "channel_label": channel_label, "route": "local", "task": task_label, "prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "trimmed": guard_triggered, "ttft": "-", "tps": "-", "ms": int((time.time() - t0) * 1000), "status": "QUEUE_TIMEOUT(503)"})
                 if sse_sent:
                     self._send_sse_error(msg, 503, proto=proto, wfile_lock=wfile_lock)
                 else:
@@ -5276,6 +5683,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     self._send_sse_error(f"上游 {resp.status}: {err_raw}", resp.status, proto=proto, wfile_lock=wfile_lock)
                 else:
                     self._send_error_json(resp.status, err_raw)
+                srv.channel_billing.record_outcome(channel, channel_sub, status="failed", latency_ms=int((time.time() - t0) * 1000))
+                srv.record_recent({"t": time.strftime("%H:%M:%S"), "key": bill_key, "client_name": kname, "channel": channel, "channel_sub": channel_sub, "channel_label": channel_label, "route": "local", "task": task_label, "prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "trimmed": guard_triggered, "ttft": "-", "tps": "-", "ms": int((time.time() - t0) * 1000), "status": f"ERR({resp.status})"})
                 return
 
             if is_stream:
@@ -5302,7 +5711,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     srv.prefix_diag.check_cache_cliff(upstream_sid, p_tok, cac_tok, fp_info)
                     bill_p = p_tok + cont_prompt
                     bill_c = min(bill_p, cac_tok + cont_prompt)
-                    srv.billing.record(bill_key, kname, bill_p, c_tok, cached_tok=bill_c, images=1 if has_img else 0, bucket_key=bill_bucket, origin_ip_tag=origin_ip_tag)
+                    bill_info = srv.billing.record(bill_key, kname, bill_p, c_tok, cached_tok=bill_c, images=1 if has_img else 0, bucket_key=bill_bucket, origin_ip_tag=origin_ip_tag)
+                    srv.channel_billing.record_outcome(channel, channel_sub, status="ok", prompt_tok=bill_p, completion_tok=c_tok, cached_tok=bill_c, latency_ms=tot_ms, cost_cny=bill_info["cost_cny"], cost_usd=bill_info["cost_usd"])
                     # Decode 速度只统计纯净主流式阶段，绝不被补刀耗时污染；不硬钳 0.05s 避免制造假峰值
                     dec_wall_s = (t_stream_end - (t_up + ((ttft_ms or 0) / 1000.0))) if ttft_ms is not None else None
                     status_str = f"OK(cont={cont_rounds})" if cont_rounds else ("ABORT" if st_res["aborted"] else "OK")
@@ -5315,7 +5725,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                         usage_has_compl=bool(st_res.get("usage_has_compl", False)),
                         log_ctx={"sid": upstream_sid, "proto": eff_proto, "task": task_label, "effort": adapt_meta.get("effort"), "ms": tot_ms, "status": status_str},
                     )
-                    srv.record_recent({"t": time.strftime("%H:%M:%S"), "key": bill_key, "client_name": kname, "route": "local", "task": task_label, "prompt_tokens": p_tok, "completion_tokens": c_tok, "cached_tokens": cac_tok, "trimmed": guard_triggered, "ttft": f"{eff_ttft_ms}ms" if eff_ttft_ms is not None else "-", "tps": f"{tps:.1f}" if tps else "-", "ms": tot_ms, "status": status_str})
+                    srv.record_recent({"t": time.strftime("%H:%M:%S"), "key": bill_key, "client_name": kname, "channel": channel, "channel_sub": channel_sub, "channel_label": channel_label, "route": "local", "task": task_label, "prompt_tokens": p_tok, "completion_tokens": c_tok, "cached_tokens": cac_tok, "trimmed": guard_triggered, "ttft": f"{eff_ttft_ms}ms" if eff_ttft_ms is not None else "-", "tps": f"{tps:.1f}" if tps else "-", "ms": tot_ms, "status": status_str})
                 else:
                     ttft_ms = None
                     p_tok = c_tok = cac_tok = reas_tok = 0
@@ -5370,7 +5780,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     tot_ms = int((t_stream_end - t0) * 1000)
                     srv.ctx_guard.calibrate(est_tok, p_tok)
                     srv.prefix_diag.check_cache_cliff(upstream_sid, p_tok, cac_tok, fp_info)
-                    srv.billing.record(bill_key, kname, p_tok, c_tok, cached_tok=cac_tok, images=1 if has_img else 0, bucket_key=bill_bucket, origin_ip_tag=origin_ip_tag)
+                    bill_info = srv.billing.record(bill_key, kname, p_tok, c_tok, cached_tok=cac_tok, images=1 if has_img else 0, bucket_key=bill_bucket, origin_ip_tag=origin_ip_tag)
+                    srv.channel_billing.record_outcome(channel, channel_sub, status="ok", prompt_tok=p_tok, completion_tok=c_tok, cached_tok=cac_tok, latency_ms=tot_ms, cost_cny=bill_info["cost_cny"], cost_usd=bill_info["cost_usd"])
                     dec_wall_s = (t_stream_end - (t_up + ((ttft_ms or 0) / 1000.0))) if ttft_ms is not None else None
                     eff_ttft_ms, tps = srv.record_request_speed(
                         model=active_model,
@@ -5381,7 +5792,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                         usage_has_compl=(c_tok > 0),
                         log_ctx={"sid": upstream_sid, "proto": eff_proto, "task": task_label, "effort": adapt_meta.get("effort"), "ms": tot_ms, "status": "OK"},
                     )
-                    srv.record_recent({"t": time.strftime("%H:%M:%S"), "key": bill_key, "client_name": kname, "route": "local", "task": task_label, "prompt_tokens": p_tok, "completion_tokens": c_tok, "cached_tokens": cac_tok, "trimmed": guard_triggered, "ttft": f"{eff_ttft_ms}ms" if eff_ttft_ms is not None else "-", "tps": f"{tps:.1f}" if tps else "-", "ms": tot_ms, "status": "OK"})
+                    srv.record_recent({"t": time.strftime("%H:%M:%S"), "key": bill_key, "client_name": kname, "channel": channel, "channel_sub": channel_sub, "channel_label": channel_label, "route": "local", "task": task_label, "prompt_tokens": p_tok, "completion_tokens": c_tok, "cached_tokens": cac_tok, "trimmed": guard_triggered, "ttft": f"{eff_ttft_ms}ms" if eff_ttft_ms is not None else "-", "tps": f"{tps:.1f}" if tps else "-", "ms": tot_ms, "status": "OK"})
             else:
                 raw_resp = resp.read()
                 data = json.loads(raw_resp.decode("utf-8", errors="replace"))
@@ -5450,6 +5861,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     _inject_usage_cost(u, bill_info)
                     usage_owner["usage"] = adjust_usage_for_client(u, guard_triggered, guard_saved)
                     tot_ms = int((time.time() - t0) * 1000)
+                    srv.channel_billing.record_outcome(channel, channel_sub, status="ok", prompt_tok=bill_p, completion_tok=c_tok, cached_tok=bill_c, latency_ms=tot_ms, cost_cny=bill_info["cost_cny"], cost_usd=bill_info["cost_usd"])
                     eff_ttft_ms, tps = srv.record_request_speed(
                         model=active_model,
                         p_tok=main_p0 or p_tok, cac_tok=main_cac0 or cac_tok, c_tok=main_c0 or c_tok,
@@ -5459,7 +5871,11 @@ class GatewayHandler(BaseHTTPRequestHandler):
                         usage_has_compl=bool(main_c0 or c_tok),
                         log_ctx={"sid": upstream_sid, "proto": eff_proto, "task": task_label, "effort": adapt_meta.get("effort"), "ms": tot_ms, "status": f"OK(cont={cont_rounds})" if cont_rounds else "OK"},
                     )
-                    srv.record_recent({"t": time.strftime("%H:%M:%S"), "key": bill_key, "client_name": kname, "route": "local", "task": task_label, "prompt_tokens": p_tok, "completion_tokens": c_tok, "cached_tokens": cac_tok, "trimmed": guard_triggered, "ttft": f"{eff_ttft_ms}ms" if eff_ttft_ms is not None else "-", "tps": f"{tps:.1f}" if tps else "-", "ms": tot_ms, "status": f"OK(cont={cont_rounds})" if cont_rounds else "OK"})
+                    srv.record_recent({"t": time.strftime("%H:%M:%S"), "key": bill_key, "client_name": kname, "channel": channel, "channel_sub": channel_sub, "channel_label": channel_label, "route": "local", "task": task_label, "prompt_tokens": p_tok, "completion_tokens": c_tok, "cached_tokens": cac_tok, "trimmed": guard_triggered, "ttft": f"{eff_ttft_ms}ms" if eff_ttft_ms is not None else "-", "tps": f"{tps:.1f}" if tps else "-", "ms": tot_ms, "status": f"OK(cont={cont_rounds})" if cont_rounds else "OK"})
+                else:
+                    tot_ms = int((time.time() - t0) * 1000)
+                    srv.channel_billing.record_outcome(channel, channel_sub, status="ok", latency_ms=tot_ms)
+                    srv.record_recent({"t": time.strftime("%H:%M:%S"), "key": bill_key, "client_name": kname, "channel": channel, "channel_sub": channel_sub, "channel_label": channel_label, "route": "local", "task": task_label, "prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "trimmed": guard_triggered, "ttft": "-", "tps": "-", "ms": tot_ms, "status": "OK"})
                 if translated_from == "anthropic":
                     data = translate_openai_to_anthropic(data, req_model or active_model)
                 elif translated_from == "responses":
@@ -5467,6 +5883,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 self._send_json(200, data)
         except Exception as e:
             LOG.write_line("gateway", f"[ERROR] {path} {type(e).__name__}: {e}")
+            srv.channel_billing.record_outcome(channel, channel_sub, status="failed", latency_ms=int((time.time() - t0) * 1000))
+            srv.record_recent({"t": time.strftime("%H:%M:%S"), "key": bill_key, "client_name": kname, "channel": channel, "channel_sub": channel_sub, "channel_label": channel_label, "route": "local", "task": task_label, "prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "trimmed": guard_triggered, "ttft": "-", "tps": "-", "ms": int((time.time() - t0) * 1000), "status": "ERR(502)"})
             if sse_sent:
                 self._send_sse_error(f"网关异常: {e}", 502, proto=proto, wfile_lock=wfile_lock)
             elif not getattr(self.wfile, "closed", False):

@@ -204,7 +204,51 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .slot-redline-mark { position: absolute; top: -3px; bottom: -3px; width: 2px; background: var(--accent-red); box-shadow: 0 0 7px var(--accent-red); border-radius: 1px; }
   .slot-foot { display: flex; justify-content: space-between; align-items: center; font-size: 11px; color: var(--text-muted); font-family: var(--mono); }
 
-  /* 区 4: 账本与自适应策略 + 流水与热力日历 */
+  /* 区 4: 业务通道分账 + 账本与自适应策略 + 流水与热力日历 */
+  .channel-grid {
+    display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px;
+  }
+  @media (max-width: 1024px) { .channel-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 640px) { .channel-grid { grid-template-columns: 1fr; } }
+  .channel-card {
+    container-type: inline-size;
+    background: rgba(0,0,0,0.40); border: 1px solid rgba(56,189,248,0.2);
+    border-radius: 12px; padding: 13px 15px; display: flex; flex-direction: column; gap: 8px;
+    min-width: 0; position: relative; overflow: hidden;
+  }
+  .channel-card::before {
+    content: ''; position: absolute; top: 0; left: 0; right: 0; height: 2px; opacity: 0.85;
+  }
+  .channel-card.ch-self::before { background: linear-gradient(90deg, #00f0ff, #38bdf8); }
+  .channel-card.ch-game::before { background: linear-gradient(90deg, #00ff9d, #38bdf8); }
+  .channel-card.ch-rental::before { background: linear-gradient(90deg, #ff9900, #b026ff); }
+  .channel-card.ch-rental.paused { border-color: rgba(255,51,102,0.45); }
+  .channel-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .channel-head h3 { font-size: 13.5px; font-weight: 700; color: #fff; margin: 0; }
+  .channel-kpi-row { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; flex-wrap: wrap; font-family: var(--mono); }
+  .channel-tokens { font-size: 20px; font-weight: 800; color: #fff; }
+  .channel-share { font-size: 12px; font-weight: 700; }
+  .channel-bar { width: 100%; height: 6px; border-radius: 3px; background: rgba(255,255,255,0.08); overflow: hidden; }
+  .channel-bar-fill { height: 100%; border-radius: 3px; transition: width 0.3s; }
+  .channel-meta { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 10px; font-size: 11.5px; font-family: var(--mono); color: var(--text-muted); }
+  .channel-meta strong { color: #e2e8f0; font-weight: 600; }
+  .ch-details { font-size: 11px; font-family: var(--mono); border-top: 1px dashed rgba(255,255,255,0.09); padding-top: 6px; }
+  .ch-details summary { cursor: pointer; color: #94a3b8; user-select: none; list-style: none; }
+  .ch-details summary::-webkit-details-marker { display: none; }
+  .ch-details summary:hover { color: #e2e8f0; }
+  .ch-sub-list { display: flex; flex-direction: column; gap: 4px; margin-top: 6px; }
+  .ch-sub-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; color: #cbd5e1; padding: 3px 6px; border-radius: 6px; background: rgba(255,255,255,0.03); }
+  .ch-badge {
+    display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; border-radius: 5px;
+    font-size: 11px; font-weight: 700; font-family: var(--mono); white-space: nowrap;
+    border: 1px solid transparent;
+  }
+  .ch-badge-self { background: rgba(0,240,255,0.12); color: #00f0ff; border-color: rgba(0,240,255,0.32); }
+  .ch-badge-game { background: rgba(0,255,157,0.12); color: #00ff9d; border-color: rgba(0,255,157,0.34); }
+  .ch-badge-xiuxian { background: rgba(16,185,129,0.16); color: #34d399; border-color: rgba(52,211,153,0.42); }
+  .ch-badge-tetris { background: rgba(56,189,248,0.16); color: #7dd3fc; border-color: rgba(125,211,252,0.42); }
+  .ch-badge-rental { background: rgba(255,153,0,0.16); color: #ffb84d; border-color: rgba(255,153,0,0.45); }
+  .table-region { overflow-x: auto; max-inline-size: 100%; container-type: inline-size; }
   .bill-summary-strip {
     display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;
     padding: 8px 12px; margin-bottom: 10px; border-radius: 10px;
@@ -385,8 +429,24 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     </div>
   </section>
 
-  <!-- 区 4 · 算力账本与自适应策略区（双栏并排 + 流水与热力日历） -->
+  <!-- 区 4 · 业务通道分账、算力账本与自适应策略区 -->
   <section id="zone-billing" class="zone">
+    <div class="panel" id="channel-panel">
+      <div class="panel-title">
+        <span>📊 业务通道用量分账</span>
+        <span style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <span id="rental-status-pill" class="badge badge-muted">出租状态探测中...</span>
+          <div class="tab-pills" role="tablist" aria-label="分账统计维度">
+            <button type="button" class="tab-pill active" id="ch-scope-today" onclick="setChannelScope('today', this)">今日</button>
+            <button type="button" class="tab-pill" id="ch-scope-all" onclick="setChannelScope('all_time', this)">历史累计</button>
+          </div>
+        </span>
+      </div>
+      <div class="channel-grid" id="channel-grid">
+        <article class="channel-card ch-self"><header class="channel-head"><h3>个人自用</h3><span class="badge">加载中</span></header></article>
+      </div>
+    </div>
+
     <div class="two-col">
       <div class="panel">
         <div class="panel-title">
@@ -423,9 +483,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
     <div class="panel">
       <div class="panel-title"><span>📜 最近请求实时流水</span><span id="recent-tag" style="font-size:11px;color:var(--text-muted);font-family:var(--mono);">-</span></div>
-      <div style="overflow-x:auto;">
+      <div tabindex="0" role="region" aria-label="最近请求实时流水" class="table-region">
         <table>
-          <thead><tr><th>时间</th><th>调用方 / 来源</th><th>路由</th><th>档位 / 任务</th><th>输入 / 输出 (缓存)</th><th>状态</th><th>TTFT / TPS</th><th>耗时</th></tr></thead>
+          <thead><tr><th>时间</th><th>通道</th><th>调用方 / 来源</th><th>路由</th><th>档位 / 任务</th><th>输入 / 输出 (缓存)</th><th>状态</th><th>TTFT / TPS</th><th>耗时</th></tr></thead>
           <tbody id="recent-tbody"></tbody>
         </table>
       </div>
@@ -476,8 +536,112 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 <script>
 let statsCache = null;
 let calMetric = 'tokens';
+let channelScope = 'today';
+const chDetailsOpen = { 'local-game': null, 'rental': null };
 let calYear = new Date().getFullYear();
 let calMonth = new Date().getMonth();
+
+function setChannelScope(scope, el) {
+  channelScope = scope === 'all_time' ? 'all_time' : 'today';
+  const b1 = document.getElementById('ch-scope-today');
+  const b2 = document.getElementById('ch-scope-all');
+  if (b1) b1.classList.toggle('active', channelScope === 'today');
+  if (b2) b2.classList.toggle('active', channelScope === 'all_time');
+  if (statsCache) renderChannelBilling(statsCache.channel_billing || {}, statsCache.rental_status || {});
+}
+
+function fmtTokCompactSafe(n) {
+  n = Number(n) || 0;
+  if (n >= 1000000) return (n / 1000000).toFixed(2) + 'M';
+  if (n >= 1000) return (n / 1000).toFixed(1) + 'K';
+  return String(n);
+}
+
+function renderChannelBadge(r) {
+  const ch = String((r && r.channel) || 'self');
+  const sub = String((r && r.channel_sub) || ch);
+  let cls = 'ch-badge-self';
+  let txt = String((r && r.channel_label) || '自用');
+  if (ch === 'local-game') {
+    if (sub === 'local-game:xiuxian') { cls = 'ch-badge-xiuxian'; if (!r.channel_label) txt = '游戏·修仙'; }
+    else if (sub === 'local-game:tetris') { cls = 'ch-badge-tetris'; if (!r.channel_label) txt = '游戏·方块'; }
+    else { cls = 'ch-badge-game'; if (!r.channel_label) txt = '本地游戏'; }
+  } else if (ch === 'rental') {
+    cls = 'ch-badge-rental';
+    if (!r.channel_label) txt = '算力租用';
+  }
+  return `<span class="ch-badge ${cls}" title="${esc(sub)}">${esc(txt)}</span>`;
+}
+
+function renderChannelBilling(cb, rentalStatus) {
+  const grid = document.getElementById('channel-grid');
+  const pill = document.getElementById('rental-status-pill');
+  if (!grid) return;
+  const scopeData = (cb && cb[channelScope]) || {};
+  const rs = rentalStatus || {};
+  const rentOpen = rs.enabled !== false;
+  const rData = scopeData.rental || {};
+  const rlCnt = Number(rData.calls_rate_limited || 0) + Number(rData.calls_rejected || 0);
+  if (pill) {
+    pill.className = rentOpen ? 'badge badge-ok' : 'badge badge-err';
+    pill.innerText = rentOpen
+      ? `出租已开启 · 限流 ${rs.rpm_limit != null ? rs.rpm_limit : 20}/分 · 上限 ${rs.max_tokens_cap != null ? rs.max_tokens_cap : 2048} tok${rlCnt > 0 ? ' · 拦截 ' + rlCnt : ''}`
+      : `出租已暂停 (503)${rlCnt > 0 ? ' · 拦截 ' + rlCnt : ''}`;
+  }
+  const defs = [
+    { key: 'self', title: '👤 个人自用', prio: 'P0/原级', cls: 'ch-self', color: '#00f0ff', subTitle: '通道说明：Hermes / Claude / Codex / 自用 Key' },
+    { key: 'local-game', title: '🎮 本地游戏', prio: 'P1', cls: 'ch-game', color: '#00ff9d', subTitle: '游戏子标签明细 (X-Game-Id)' },
+    { key: 'rental', title: '💸 算力租用', prio: 'P2 闲时', cls: 'ch-rental' + (rentOpen ? '' : ' paused'), color: '#ff9900', subTitle: '租户 / 卡密明细 (X-Rental-Id)' },
+  ];
+  grid.innerHTML = defs.map(def => {
+    const b = scopeData[def.key] || {};
+    const calls = Number(b.calls || 0);
+    const ok = Number(b.calls_ok || 0);
+    const fail = Number(b.calls_failed || 0);
+    const rl = Number(b.calls_rate_limited || 0);
+    const rej = Number(b.calls_rejected || 0);
+    const pt = Number(b.prompt_tokens || 0);
+    const ct = Number(b.completion_tokens || 0);
+    const tot = Number(b.total_tokens || (pt + ct));
+    const share = Number(b.token_share_pct || 0);
+    const avgMs = Number(b.avg_latency_ms || 0);
+    const cny = Number(b.cost_cny || 0);
+    const subs = b.sub_tags && typeof b.sub_tags === 'object' ? Object.entries(b.sub_tags) : [];
+    const subTip = subs.length
+      ? subs.map(([sk, sv]) => `${sv.label || sk}: ${sv.calls_ok || 0}次 / ${fmtTokCompactSafe(sv.total_tokens)} tok`).join(' | ')
+      : '';
+    const extraBadge = def.key === 'rental'
+      ? `<span class="badge ${rentOpen ? 'badge-ok' : 'badge-err'}">${rentOpen ? '开启' : '已暂停'}</span>`
+      : `<span class="badge badge-muted">${esc(def.prio)}</span>`;
+    const isOpen = chDetailsOpen[def.key] !== null ? Boolean(chDetailsOpen[def.key]) : (subs.length > 0);
+    const subBlock = def.key === 'self'
+      ? `<div class="ch-details" style="color:var(--text-muted);">${esc(def.subTitle)}</div>`
+      : `<details class="ch-details"${isOpen ? ' open' : ''} ontoggle="chDetailsOpen['${def.key}']=this.open">
+           <summary>▾ ${esc(def.subTitle)} (${subs.length})</summary>
+           <div class="ch-sub-list">
+             ${subs.length ? subs.map(([sk, sv]) =>
+               `<div class="ch-sub-row"><span>${esc(sv.label || sk)}</span><span><b>${fmt(sv.calls)}</b> 次 (成功 ${fmt(sv.calls_ok)}${sv.calls_failed ? '/败 ' + fmt(sv.calls_failed) : ''}) · ${fmtTokCompactSafe(sv.total_tokens)} tok</span></div>`
+             ).join('') : '<div class="ch-sub-row" style="color:var(--text-muted);">暂无子标签记录</div>'}
+           </div>
+         </details>`;
+    const blockedTxt = def.key === 'rental' ? ` / 限流 ${fmt(rl)} / 拒 ${fmt(rej)}` : (rl > 0 ? ` / 限流 ${fmt(rl)}` : '');
+    return `<article class="channel-card ${def.cls}"${subTip ? ` title="${esc(subTip)}"` : ''}>
+      <header class="channel-head"><h3>${def.title}</h3>${extraBadge}</header>
+      <div class="channel-kpi-row">
+        <strong class="channel-tokens" style="color:${def.color};">${fmt(tot)} <span style="font-size:11px;font-weight:400;color:var(--text-muted);">tok</span></strong>
+        <span class="channel-share" style="color:${def.color};">占比 ${share.toFixed(1)}%</span>
+      </div>
+      <div class="channel-bar"><div class="channel-bar-fill" style="width:${Math.min(100, Math.max(0, share)).toFixed(1)}%;background:${def.color};"></div></div>
+      <div class="channel-meta">
+        <span>请求: <strong>${fmt(calls)}</strong> (成 ${fmt(ok)} / 败 ${fmt(fail)}${blockedTxt})</span>
+        <span>均耗: <strong>${avgMs > 0 ? avgMs.toFixed(0) + 'ms' : '-'}</strong></span>
+        <span>入/出: <strong>${fmtTokCompactSafe(pt)} / ${fmtTokCompactSafe(ct)}</strong></span>
+        <span>估费: <strong>¥${cny.toFixed(4)}</strong></span>
+      </div>
+      ${subBlock}
+    </article>`;
+  }).join('');
+}
 
 function esc(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -944,7 +1108,8 @@ async function refreshStats() {
     renderLiveQueue(d.active_requests || conc.active_requests || [], d.waiting_queue || conc.waiting_queue || [], conc);
     renderSlots(conc, hitRate);
 
-    // 区 4: 账本 + 自适应 8 档
+    // 区 4: 业务通道分账 + 账本 + 自适应 8 档
+    renderChannelBilling(d.channel_billing || {}, d.rental_status || {});
     document.getElementById('hud-standard').innerText = d.pricing_standard || 'DeepSeek-V4.1-Flash';
     document.getElementById('hud-tier').innerText = d.active_tier === 'offpeak' ? '🌙 闲时半价' : '☀️ 峰时标准';
     document.getElementById('hud-today-cny').innerText = `¥${tCny.toFixed(4)}`;
@@ -971,8 +1136,8 @@ async function refreshStats() {
     document.getElementById('recent-tag').innerText = `最近 ${rec.length} 条`;
     document.getElementById('recent-tbody').innerHTML = rec.length ? rec.map(r => {
       const hr = r.prompt_tokens > 0 ? ((r.cached_tokens || 0) / r.prompt_tokens * 100).toFixed(0) + '%' : '-';
-      return `<tr><td>${esc(r.t || '-')}</td><td><span class="key-pill">${esc(r.client_name || r.key || '-')}</span></td><td>${esc(r.route || 'local')}</td><td title="${esc(r.task || '')}">${esc(fmtTask(r.task))}</td><td>${fmt(r.prompt_tokens)} / ${fmt(r.completion_tokens)} (${hr})</td><td>${r.trimmed ? '✂️ 裁剪' : (r.status || 'OK')}</td><td>${esc(r.ttft || '-')} / ${esc(r.tps || '-')}</td><td>${r.ms || 0}ms</td></tr>`;
-    }).join('') : '<tr><td colspan="8" style="text-align:center;color:var(--text-muted);">暂无请求记录</td></tr>';
+      return `<tr><td>${esc(r.t || '-')}</td><td>${renderChannelBadge(r)}</td><td><span class="key-pill">${esc(r.client_name || r.key || '-')}</span></td><td>${esc(r.route || 'local')}</td><td title="${esc(r.task || '')}">${esc(fmtTask(r.task))}</td><td>${fmt(r.prompt_tokens)} / ${fmt(r.completion_tokens)} (${hr})</td><td>${r.trimmed ? '✂️ 裁剪' : (r.status || 'OK')}</td><td>${esc(r.ttft || '-')} / ${esc(r.tps || '-')}</td><td>${r.ms || 0}ms</td></tr>`;
+    }).join('') : '<tr><td colspan="9" style="text-align:center;color:var(--text-muted);">暂无请求记录</td></tr>';
 
     // 区 5: 集群 Mesh + 热力日历
     if (d.mesh) renderMesh(d.mesh, d);
