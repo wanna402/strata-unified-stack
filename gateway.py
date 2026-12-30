@@ -4396,13 +4396,15 @@ class StrataGatewayServer(ExclusiveThreadingHTTPServer):
                 t_up=t_up, expect_prompt=int(p_tok or 0), expect_output=int(c_tok or 0),
                 expect_cached=int(cac_tok or 0), has_images=bool(has_img),
             )
-            if polled is None:
-                # 后端在响应体发送后数毫秒才写入 /metrics.history，短等一次避开竞态
+            if polled is None or (polled.get("source") != "metrics" and polled.get("drafts_offered") is None):
+                # 后端可能先更新 last_timings 后写入 /metrics.history，短等一次再补采 DFlash 字段
                 time.sleep(0.06)
-                polled = self.queue.fetch_request_timings(
+                polled2 = self.queue.fetch_request_timings(
                     t_up=t_up, expect_prompt=int(p_tok or 0), expect_output=int(c_tok or 0),
                     expect_cached=int(cac_tok or 0), has_images=bool(has_img),
                 )
+                if polled2 is not None and (polled is None or polled2.get("drafts_offered") is not None):
+                    polled = polled2
             if eng is None:
                 eng = polled
             elif polled is not None:
