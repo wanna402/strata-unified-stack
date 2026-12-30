@@ -10,3 +10,4 @@
 2026-12-30 v1.2.2 - fix(gateway): read incoming reasoning_effort before difficulty.apply for local-game low effort
 2026-12-30 v1.2.3 - feat(gateway): T7 rental no_aging P0>P2 isolation, block raw chat by default and biz header whitelist
 2026-12-30 v1.2.4 - fix(gateway): safe pythonw.exe windowless startup and silence client-abort in _send_json
+2026-12-30 v1.2.5 - fix(gateway,dashboard): support basalt v0.12.0 drafting metrics fallback (requests/last_timings), engine.spec/version and fix duplicate label

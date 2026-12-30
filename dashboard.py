@@ -662,7 +662,8 @@ function resolveSpecLabel(sm, modelFamily) {
   if (drafting) return String(sm.drafting);
   if (String(modelFamily || '').toLowerCase() === 'muse_glimmer') return 'DFlash-2';
   if (Number((sm && sm.mtp) || 0) > 0) return 'MTP';
-  return '投机解码';
+  if (Number((sm && sm.spec) || 0) > 0) return `Spec-${sm.spec}`;
+  return '';
 }
 function buildSpeedTooltip(kind, spd, avg, max, maxAt, samples, tokens, sec, tAvg, tMax, tSamples, tTokens) {
   const winMin = Math.round((Number(spd.window_timeout_s) || 300) / 60);
@@ -1094,10 +1095,13 @@ async function refreshStats() {
     );
 
     const specLabel = resolveSpecLabel(sm, d.model_family);
+    const specTitlePrefix = specLabel ? `${specLabel} ` : '';
     const off = Number(sm.drafts_offered || 0), acc = Number(sm.drafts_accepted || 0);
-    document.getElementById('c-spec-label').innerText = `🚀 ${specLabel} 投机解码采纳率`;
+    const dSrc = String(sm.drafts_source || '');
+    const srcHint = dSrc.startsWith('recent_') ? `近 ${dSrc.slice(7)} 笔` : (dSrc === 'last_timings' ? '最近 1 笔' : '累计');
+    document.getElementById('c-spec-label').innerText = `🚀 ${specTitlePrefix}投机解码采纳率`;
     document.getElementById('c-spec').innerText = off > 0 ? `${(acc / off * 100).toFixed(1)}%` : (conc.backend_online ? '待命中' : '-');
-    document.getElementById('c-spec-sub').innerText = off > 0 ? `采纳 ${fmt(acc)} / 提议 ${fmt(off)}` : `来自 /metrics ${specLabel} 草稿统计`;
+    document.getElementById('c-spec-sub').innerText = off > 0 ? `采纳 ${fmt(acc)} / 提议 ${fmt(off)} (${srcHint})` : `来自 /metrics ${specLabel || '投机解码'} 草稿统计`;
 
     const loopCnt = Number(rt.loop_soft || 0) + Number(rt.loop_hard || 0);
     document.getElementById('c-guard').innerText = `KV 命中 ${hitRate}%`;

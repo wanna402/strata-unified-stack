@@ -1664,6 +1664,21 @@ class ConcurrencyQueue:
             last_t = v1.get("last_timings") or {}
             live_pre = float(live.get("prefill_tok_s_mean") or 0.0)
             live_dec = float(live.get("tok_s") or live.get("tok_s_mean") or 0.0)
+            d_off = int(totals.get("drafts_offered") or 0)
+            d_acc = int(totals.get("drafts_accepted") or 0)
+            d_src = "totals" if d_off > 0 else ""
+            if d_off <= 0:
+                reqs = m.get("requests") if isinstance(m.get("requests"), list) else []
+                r_off = sum(int(r.get("drafts_offered") or 0) for r in reqs if isinstance(r, dict))
+                r_acc = sum(int(r.get("drafts_accepted") or 0) for r in reqs if isinstance(r, dict))
+                if r_off > 0:
+                    d_off, d_acc, d_src = r_off, r_acc, f"recent_{len(reqs)}"
+                elif int(last_t.get("draft_n") or 0) > 0:
+                    d_off = int(last_t.get("draft_n") or 0)
+                    d_acc = int(last_t.get("draft_n_accepted") or 0)
+                    d_src = "last_timings"
+            spec_n = int(engine.get("spec") or 0)
+            lookup_n = int(engine.get("lookup") or 0)
             summary = {
                 "state": live.get("state", "unknown"),
                 "queued": live.get("queued", 0),
@@ -1671,13 +1686,16 @@ class ConcurrencyQueue:
                 "live_decode_tok_s": round(live_dec, 1) if live_dec > 0 else 0.0,
                 "prefill_tok_s": live_pre or float(last_t.get("prompt_per_second") or 0.0),
                 "decode_tok_s": live_dec or float(last_t.get("predicted_per_second") or 0.0),
-                "drafts_offered": int(totals.get("drafts_offered") or 0),
-                "drafts_accepted": int(totals.get("drafts_accepted") or 0),
+                "drafts_offered": d_off,
+                "drafts_accepted": d_acc,
+                "drafts_source": d_src,
                 "drafting": str(engine.get("drafting") or ""),
+                "spec": spec_n,
+                "lookup": lookup_n,
                 "mtp": engine.get("mtp"),
-                "totals_prompt_tokens": int(totals.get("prompt_tokens") or 0),
+                "totals_prompt_tokens": int(totals.get("prompt_tokens") or totals.get("prompt") or 0),
                 "totals_reused_tokens": int(totals.get("reused") or 0),
-                "engine_version": engine.get("version") or v1.get("engine") or "-",
+                "engine_version": engine.get("version") or engine.get("engine") or v1.get("engine") or "-",
                 "uptime_s": v1.get("uptime_s", 0),
                 "last_timings": last_t,
             }
