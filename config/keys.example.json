@@ -2,6 +2,7 @@
   "_comment": "复制为 config/keys.local.json 并按实际客户端配置 API Key 与额度；该文件不进 Git",
   "_rental": {
     "rental_enabled": true,
+    "allow_raw_chat": false,
     "rpm_limit": 20,
     "max_tokens_cap": 2048,
     "paused_message": "当前算力未开放出租"

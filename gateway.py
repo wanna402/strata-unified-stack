@@ -513,6 +513,7 @@ class KeyManager:
         self._keys = {}
         self._rental_cfg = {
             "rental_enabled": True,
+            "allow_raw_chat": False,
             "rpm_limit": 20,
             "max_tokens_cap": 2048,
             "paused_message": "当前算力未开放出租",
@@ -530,6 +531,7 @@ class KeyManager:
             data = {}
             rental_cfg = {
                 "rental_enabled": True,
+                "allow_raw_chat": False,
                 "rpm_limit": 20,
                 "max_tokens_cap": 2048,
                 "paused_message": "当前算力未开放出租",
@@ -543,6 +545,8 @@ class KeyManager:
                         if isinstance(raw_rent, dict):
                             if "rental_enabled" in raw_rent:
                                 rental_cfg["rental_enabled"] = bool(raw_rent.get("rental_enabled"))
+                            if "allow_raw_chat" in raw_rent:
+                                rental_cfg["allow_raw_chat"] = bool(raw_rent.get("allow_raw_chat"))
                             if raw_rent.get("rpm_limit") is not None:
                                 try:
                                     rental_cfg["rpm_limit"] = max(0, int(raw_rent.get("rpm_limit")))
@@ -653,6 +657,11 @@ class KeyManager:
 
 
 _VALID_CHANNELS = ("self", "local-game", "rental")
+_ALLOWED_RENTAL_BIZ = {
+    "tetris-move": 180,
+    "xiuxian-commentary": 160,
+    "drama-outline": 600,
+}
 _TRUSTED_CHANNEL_RELAY_KEYS = {"admin", "v100-32g", "sk-strata", "local"}
 _GAME_LABELS = {
     "xiuxian": "游戏·修仙",
@@ -1781,7 +1790,7 @@ class ConcurrencyQueue:
         granted = 0
         while self._waiters and self.active_text < self.max_slots:
             for w in self._waiters:
-                if w["base_priority"] == 2 and w["passed"] >= self.aging_after and not w["boosted"]:
+                if w["base_priority"] == 2 and not w.get("no_aging") and w["passed"] >= self.aging_after and not w["boosted"]:
                     w["boosted"] = True
                     w["priority"] = -1
                     self.total_aging_boosts += 1
@@ -1796,7 +1805,7 @@ class ConcurrencyQueue:
                 ),
             )
             for o in self._waiters:
-                if o is not pick and o["base_priority"] == 2 and pick["priority"] < o["priority"]:
+                if o is not pick and o["base_priority"] == 2 and not o.get("no_aging") and pick["priority"] < o["priority"]:
                     o["passed"] += 1
             self._waiters.remove(pick)
             pick["granted"] = True
@@ -1853,6 +1862,7 @@ class ConcurrencyQueue:
                 "base_priority": prio,
                 "passed": int(reuse_passed or 0),
                 "boosted": bool(reuse_boosted),
+                "no_aging": bool(m.get("no_aging", False)),
                 "granted": False,
                 "label": label,
                 "key_id": eff_key,
@@ -1909,6 +1919,7 @@ class ConcurrencyQueue:
             "origin_ip_tag": tk.get("origin_ip_tag"), "tier": tk.get("tier"),
             "model": tk.get("model"), "prompt_tokens": tk.get("prompt_tokens"),
             "via_mesh": tk.get("via_mesh"), "enqueued_at": tk.get("enqueued_at"),
+            "no_aging": bool(tk.get("no_aging", False)),
         }
         self.release(req_id=tk.get("req_id"))
         return self.acquire(
@@ -4844,7 +4855,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
             self.send_header("Access-Control-Allow-Credentials", "true")
             self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        allow_h = "Content-Type, Authorization, x-api-key, api-key, anthropic-version, x-priority, x-task-type, x-client-channel, x-game-id, x-rental-id"
+        allow_h = "Content-Type, Authorization, x-api-key, api-key, anthropic-version, x-priority, x-task-type, x-client-channel, x-game-id, x-rental-id, x-strata-rental-biz"
         req_h = self.headers.get("Access-Control-Request-Headers") if getattr(self, "headers", None) else None
         if req_h:
             allow_h = ", ".join(dict.fromkeys([h.strip() for h in (allow_h + "," + req_h).split(",") if h.strip()]))
@@ -5080,6 +5091,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 "billing_all": bill_all, "channel_billing": ch_bill,
                 "rental_status": {
                     "enabled": bool(rent_cfg.get("rental_enabled", True)),
+                    "allow_raw_chat": bool(rent_cfg.get("allow_raw_chat", False)),
                     "rpm_limit": int(rent_cfg.get("rpm_limit", 20)),
                     "max_tokens_cap": int(rent_cfg.get("max_tokens_cap", 2048)),
                     "paused_message": str(rent_cfg.get("paused_message") or "当前算力未开放出租"),
@@ -5191,7 +5203,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
         headers.update(srv.mesh.build_outbound_headers(peer))
         if peer.get("api_key"):
             headers["Authorization"] = f"Bearer {peer['api_key']}"
-        for sh in _PASS_SESSION_HEADERS + ("X-Client-Channel", "X-Game-Id", "X-Rental-Id"):
+        for sh in _PASS_SESSION_HEADERS + ("X-Client-Channel", "X-Game-Id", "X-Rental-Id", "X-Strata-Rental-Biz"):
             if self.headers.get(sh):
                 headers[sh] = self.headers[sh]
         conn = resp = None
@@ -5308,6 +5320,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
             return
 
         # 算力租用与单 Key 护栏（热加载配置，优先于对端转发与本地入队）
+        rental_biz = ""
         if channel == "rental":
             rent_cfg = srv.key_manager.get_rental_config()
             if not rent_cfg.get("rental_enabled", True):
@@ -5315,6 +5328,13 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 srv.channel_billing.record_outcome(channel, channel_sub, status="paused", latency_ms=tot_ms)
                 srv.record_recent({"t": time.strftime("%H:%M:%S"), "key": bill_key, "client_name": kname, "channel": channel, "channel_sub": channel_sub, "channel_label": channel_label, "route": "blocked", "task": "-", "prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "trimmed": False, "ttft": "-", "tps": "-", "ms": tot_ms, "status": "PAUSED(503)"})
                 self._send_json(503, {"error": {"code": "rental_disabled", "message": rent_cfg.get("paused_message") or "当前算力未开放出租"}})
+                return
+            rental_biz = str(self.headers.get("X-Strata-Rental-Biz") or "").strip().lower()
+            if not rent_cfg.get("allow_raw_chat", False) and rental_biz not in _ALLOWED_RENTAL_BIZ:
+                tot_ms = int((time.time() - t0) * 1000)
+                srv.channel_billing.record_outcome(channel, channel_sub, status="paused", latency_ms=tot_ms)
+                srv.record_recent({"t": time.strftime("%H:%M:%S"), "key": bill_key, "client_name": kname, "channel": channel, "channel_sub": channel_sub, "channel_label": channel_label, "route": "blocked", "task": "-", "prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "trimmed": False, "ttft": "-", "tps": "-", "ms": tot_ms, "status": "BLOCK_RAW(403)"})
+                self._send_json(403, {"error": {"code": "raw_chat_disabled", "message": "对外租用通道已禁止通用对话接口，请使用专用业务接口 /rent/biz/*"}})
                 return
             g_rpm = int(rent_cfg.get("rpm_limit") or 0)
             k_rpm = int((key_entry or {}).get("rpm") or 0)
@@ -5338,6 +5358,9 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 g_cap = int(rent_cfg.get("max_tokens_cap") or 0)
                 k_cap = int((key_entry or {}).get("max_tokens_cap") or 0)
                 eff_cap = min(g_cap, k_cap) if (g_cap > 0 and k_cap > 0) else (g_cap or k_cap)
+                biz_cap = _ALLOWED_RENTAL_BIZ.get(rental_biz, 0)
+                if biz_cap > 0:
+                    eff_cap = min(eff_cap, biz_cap) if eff_cap > 0 else biz_cap
                 if eff_cap > 0:
                     clamped = False
                     for tk in ("max_tokens", "max_completion_tokens", "max_output_tokens"):
@@ -5517,12 +5540,15 @@ class GatewayHandler(BaseHTTPRequestHandler):
             body, task_header=self.headers.get("X-Task-Type", ""),
             requested_model=req_model, key_name=kname, sid=upstream_sid, proto=eff_proto,
         )
-        # 本地游戏通道默认走低思考快速档（不覆盖显式 X-Task-Type 或调用方显式思考参数）
-        if channel == "local-game" and not self.headers.get("X-Task-Type"):
-            has_explicit_think = any(x is not None for x in (in_oc_ef, in_r_ef, in_re_ef, in_bg))
+        # 本地游戏 / 外部租用通道默认强制低思考快速档（租用不可通过头信息提权思考开销）
+        if channel == "rental" or (channel == "local-game" and not self.headers.get("X-Task-Type")):
+            has_explicit_think = False if channel == "rental" else any(x is not None for x in (in_oc_ef, in_r_ef, in_re_ef, in_bg))
             if not has_explicit_think:
-                gid_tag = channel_sub.split(":", 1)[1] if ":" in channel_sub else "fast"
-                task_label = f"game:{gid_tag}"
+                if channel == "rental":
+                    task_label = f"rental:{rental_biz or 'raw'}"
+                else:
+                    gid_tag = channel_sub.split(":", 1)[1] if ":" in channel_sub else "fast"
+                    task_label = f"game:{gid_tag}"
                 ef_field = str(adapt_meta.get("effort_field") or "reasoning_effort")
                 prof_levels = [str(lv).lower() for lv in ((srv.profile or {}).get("effort_levels") or [])]
                 fast_ef = "low" if (not prof_levels or "low" in prof_levels) else prof_levels[0]
@@ -5658,6 +5684,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 "model": body.get("model") or active_model,
                 "prompt_tokens": int(est_tok or 0),
                 "via_mesh": via_mesh,
+                "no_aging": (channel == "rental"),
             }
             if not srv.queue.acquire(
                 priority=prio, label=kname, key_id=bill_bucket,
