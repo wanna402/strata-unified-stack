@@ -3631,6 +3631,8 @@ def _normalize_response_timings(timings):
         out_t_d["drafts_offered"] = int(timings.get("draft_n") or 0)
     if timings.get("drafts_accepted") is not None:
         out_t_d["drafts_accepted"] = int(timings.get("drafts_accepted") or 0)
+    elif timings.get("draft_n_accepted") is not None:
+        out_t_d["drafts_accepted"] = int(timings.get("draft_n_accepted") or 0)
     elif timings.get("draft_accepted") is not None:
         out_t_d["drafts_accepted"] = int(timings.get("draft_accepted") or 0)
     return out_t_d
@@ -4391,7 +4393,7 @@ class StrataGatewayServer(ExclusiveThreadingHTTPServer):
                              allow_backend_poll=True, usage_has_compl=True, log_ctx=None):
         """统一采集并按门槛记录 Prefill/Decode 速度，返回用于流水展示的 (ttft_ms, decode_tps)。"""
         eng = _normalize_response_timings(response_timings)
-        if (eng is None or eng.get("drafts_offered") is None) and allow_backend_poll:
+        if (eng is None or eng.get("drafts_offered") is None or eng.get("drafts_accepted") is None) and allow_backend_poll:
             polled = self.queue.fetch_request_timings(
                 t_up=t_up, expect_prompt=int(p_tok or 0), expect_output=int(c_tok or 0),
                 expect_cached=int(cac_tok or 0), has_images=bool(has_img),
