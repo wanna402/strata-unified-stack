@@ -7,3 +7,4 @@
 2026-12-30 v1.1.5 - fix(gateway): parse draft_n_accepted from response timings so [DONE] logs DFlash acceptance accurately
 2026-12-30 v1.2.0 - feat(gateway,dashboard): API channel isolation (self/local-game/rental), rental guardrails and split billing
 2026-12-30 v1.2.1 - perf(gateway): default local-game channel to low thinking effort (game:<id>)
+2026-12-30 v1.2.2 - fix(gateway): read incoming reasoning_effort before difficulty.apply for local-game low effort

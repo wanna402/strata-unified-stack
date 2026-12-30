@@ -5510,15 +5510,16 @@ class GatewayHandler(BaseHTTPRequestHandler):
         eff_proto = "chat" if translated_from else proto
         in_oc_ef = (body.get("output_config") or {}).get("effort") if isinstance(body.get("output_config"), dict) else None
         in_r_ef = (body.get("reasoning") or {}).get("effort") if isinstance(body.get("reasoning"), dict) else None
+        in_re_ef = body.get("reasoning_effort")
         in_bg = (body.get("thinking") or {}).get("budget_tokens") if isinstance(body.get("thinking"), dict) else body.get("reasoning_budget_tokens")
-        in_samp = (body.get("temperature"), body.get("top_p"), body.get("top_k"), in_oc_ef or in_r_ef or body.get("reasoning_effort"), in_bg)
+        in_samp = (body.get("temperature"), body.get("top_p"), body.get("top_k"), in_oc_ef or in_r_ef or in_re_ef, in_bg)
         task_label, adapt_meta = srv.difficulty.apply(
             body, task_header=self.headers.get("X-Task-Type", ""),
             requested_model=req_model, key_name=kname, sid=upstream_sid, proto=eff_proto,
         )
-        # 本地游戏通道默认走低思考快速档（不覆盖显式 X-Task-Type 或显式思考参数）
+        # 本地游戏通道默认走低思考快速档（不覆盖显式 X-Task-Type 或调用方显式思考参数）
         if channel == "local-game" and not self.headers.get("X-Task-Type"):
-            has_explicit_think = any(x is not None for x in (in_oc_ef, in_r_ef, body.get("reasoning_effort"), in_bg))
+            has_explicit_think = any(x is not None for x in (in_oc_ef, in_r_ef, in_re_ef, in_bg))
             if not has_explicit_think:
                 gid_tag = channel_sub.split(":", 1)[1] if ":" in channel_sub else "fast"
                 task_label = f"game:{gid_tag}"
