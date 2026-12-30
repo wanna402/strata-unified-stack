@@ -4396,6 +4396,13 @@ class StrataGatewayServer(ExclusiveThreadingHTTPServer):
                 t_up=t_up, expect_prompt=int(p_tok or 0), expect_output=int(c_tok or 0),
                 expect_cached=int(cac_tok or 0), has_images=bool(has_img),
             )
+            if polled is None:
+                # 后端在响应体发送后数毫秒才写入 /metrics.history，短等一次避开竞态
+                time.sleep(0.06)
+                polled = self.queue.fetch_request_timings(
+                    t_up=t_up, expect_prompt=int(p_tok or 0), expect_output=int(c_tok or 0),
+                    expect_cached=int(cac_tok or 0), has_images=bool(has_img),
+                )
             if eng is None:
                 eng = polled
             elif polled is not None:

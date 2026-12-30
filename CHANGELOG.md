@@ -2,3 +2,4 @@
 
 2026-12-29 v1.1.1 - 引入三段式版本号体系与双机待重启防假同步机制
 2026-12-30 v1.1.2 - perf(glimmer,launcher,gateway): 256K q8_0 VRAM headroom, BELOW_NORMAL+0x0F affinity, 24h sticky TTL with fixed initial effort, effort fingerprint & [DONE] telemetry
+2026-12-30 v1.1.3 - fix(gateway): retry /metrics once after 60ms so [DONE] reliably logs DFlash draft acceptance
