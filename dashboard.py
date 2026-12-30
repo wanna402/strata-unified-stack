@@ -992,13 +992,16 @@ function renderSlots(conc, hitRate) {
     const stText = (s.stage || 'idle').toUpperCase();
     const stBadgeCls = s.is_active ? 'badge badge-ok' : 'badge badge-muted';
     const rlMark = rlPct > 0 ? `<div class="slot-redline-mark" style="left:${rlPct.toFixed(1)}%;" title="防爆红线 ${fmtCtx(rl)} (${rlPct.toFixed(0)}%)"></div>` : '';
+    const slotKv = (s.is_active && s.kv_hit_pct != null) ? `${Number(s.kv_hit_pct).toFixed(1)}%` : `${esc(hitRate)}%`;
+    const slotKvLabel = (s.is_active && s.kv_hit_pct != null) ? `当前 KV 命中 ${slotKv}` : `KV 命中 ${slotKv}`;
+    const genSuffix = (s.is_active && Number(s.generated || 0) > 0) ? ` <span style="color:var(--accent-green);font-size:11px;">(生成 +${fmt(s.generated)})</span>` : '';
     return `<div class="slot-card">
       <div class="slot-head">
         <span>Slot #${esc(s.slot_num)}</span>
         <span class="${stBadgeCls}">${esc(stText)}</span>
       </div>
       <div class="slot-metrics">
-        <strong style="color:#fff;">${fmt(used)} <span style="color:var(--text-muted);font-weight:400;">/ ${fmtCtx(cap)}</span></strong>
+        <strong style="color:#fff;">${fmt(used)}${genSuffix} <span style="color:var(--text-muted);font-weight:400;">/ ${fmtCtx(cap)}</span></strong>
         <span style="color:${fillCls === 'crit' ? 'var(--accent-red)' : (fillCls === 'warn' ? 'var(--accent-yellow)' : 'var(--accent)')};">${pct.toFixed(1)}%</span>
       </div>
       <div class="slot-bar-track">
@@ -1007,7 +1010,7 @@ function renderSlots(conc, hitRate) {
       </div>
       <div class="slot-foot">
         <span>🔴 红线 ${fmtCtx(rl)}${rlPct > 0 ? ' (' + rlPct.toFixed(0) + '%)' : ''}</span>
-        <span>KV 命中 ${esc(hitRate)}%</span>
+        <span>${slotKvLabel}</span>
       </div>
     </div>`;
   }).join('') : '<div style="color:var(--text-muted);font-size:12px;">暂无槽位数据</div>';

@@ -2030,16 +2030,37 @@ class ConcurrencyQueue:
                     n_ctx = int(s.get("n_ctx") or total_ctx)
                     slot_ctx = n_ctx
                     is_p = bool(s.get("is_processing"))
-                    n_pr = int(s.get("n_prompt_tokens") or 0)
+                    p_base = int(s.get("prompt_tokens") or 0)
+                    g_cur = int(s.get("generated") or 0)
+                    reused_n = int(s.get("reused") or 0)
+                    n_pr = int(
+                        s.get("ctx_used")
+                        or (p_base + g_cur if (p_base or g_cur) else 0)
+                        or s.get("n_prompt_tokens")
+                        or s.get("n_prompt")
+                        or 0
+                    )
                     if is_p:
                         active_n += 1
                         active_pt = max(active_pt, n_pr)
+                    raw_state = str(s.get("state") or "").strip().lower()
+                    if not is_p:
+                        stage = "idle"
+                    elif raw_state in ("reading", "prefill") or sm.get("state") == "reading":
+                        stage = "prefill"
+                    else:
+                        stage = "generating"
                     slots_detail.append({
                         "slot_num": int(s.get("id", idx)) + 1,
                         "is_active": is_p,
-                        "stage": ("prefill" if sm.get("state") == "reading" else "generating") if is_p else "idle",
+                        "stage": stage,
                         "n_ctx": n_ctx,
                         "n_prompt": n_pr,
+                        "prompt_tokens": p_base,
+                        "generated": g_cur,
+                        "reused": reused_n,
+                        "tok_s": round(float(s.get("tok_s") or 0.0), 1),
+                        "kv_hit_pct": round(reused_n / p_base * 100.0, 1) if p_base > 0 else None,
                         "ctx_pct": round(n_pr / max(1, n_ctx) * 100.0, 1),
                     })
             guard_t, _ = cm.calc_context_guard_thresholds(slot_ctx, pruning_cfg)
