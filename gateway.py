@@ -46,6 +46,10 @@ import cluster_mesh as cm
 from dashboard import render_dashboard_html
 
 if sys.platform == "win32":
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
@@ -4863,12 +4867,15 @@ class GatewayHandler(BaseHTTPRequestHandler):
 
     def _send_json(self, code, data):
         raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
-        self.send_response(code)
-        self._send_cors()
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(raw)))
-        self.end_headers()
-        self.wfile.write(raw)
+        try:
+            self.send_response(code)
+            self._send_cors()
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
 
     def _send_error_json(self, code, msg):
         self._send_json(code, {"error": {"message": msg, "type": "gateway_error", "code": code}})
