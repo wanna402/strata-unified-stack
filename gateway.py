@@ -5516,6 +5516,35 @@ class GatewayHandler(BaseHTTPRequestHandler):
             body, task_header=self.headers.get("X-Task-Type", ""),
             requested_model=req_model, key_name=kname, sid=upstream_sid, proto=eff_proto,
         )
+        # 本地游戏通道默认走低思考快速档（不覆盖显式 X-Task-Type 或显式思考参数）
+        if channel == "local-game" and not self.headers.get("X-Task-Type"):
+            has_explicit_think = any(x is not None for x in (in_oc_ef, in_r_ef, body.get("reasoning_effort"), in_bg))
+            if not has_explicit_think:
+                gid_tag = channel_sub.split(":", 1)[1] if ":" in channel_sub else "fast"
+                task_label = f"game:{gid_tag}"
+                ef_field = str(adapt_meta.get("effort_field") or "reasoning_effort")
+                prof_levels = [str(lv).lower() for lv in ((srv.profile or {}).get("effort_levels") or [])]
+                fast_ef = "low" if (not prof_levels or "low" in prof_levels) else prof_levels[0]
+                if ef_field == "output_config":
+                    oc = body.get("output_config") if isinstance(body.get("output_config"), dict) else {}
+                    oc["effort"] = fast_ef
+                    body["output_config"] = oc
+                elif ef_field == "reasoning":
+                    rc = body.get("reasoning") if isinstance(body.get("reasoning"), dict) else {}
+                    rc["effort"] = fast_ef
+                    body["reasoning"] = rc
+                else:
+                    body["reasoning_effort"] = fast_ef
+                    ef_field = "reasoning_effort"
+                adapt_meta["effort"] = fast_ef
+                adapt_meta["effort_field"] = ef_field
+                adapt_meta["sticky"] = False
+                if isinstance(body.get("thinking"), dict) and body["thinking"].get("budget_tokens"):
+                    body["thinking"].pop("budget_tokens", None)
+                    adapt_meta["budget_stripped"] = True
+                if body.get("reasoning_budget_tokens"):
+                    body.pop("reasoning_budget_tokens", None)
+                    adapt_meta["budget_stripped"] = True
         prio = resolve_priority(kid, self.headers, req_model, srv.key_manager, srv.profiles_doc.get("virtual_profiles"), channel=channel)
 
         # 异构上下文自适应防爆修剪
