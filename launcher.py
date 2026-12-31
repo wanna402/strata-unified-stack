@@ -1566,15 +1566,20 @@ class StrataTrayManager:
                 ctx_tag = f" ({ctx_v // 1024}K)" if ctx_v > 0 else ""
                 item_label = f"{pname}{ctx_tag}"
 
-                def _on_pick(_i, _it, _pid=pid, _pname=pname, _act=is_act):
-                    if _act:
-                        return
-                    self.switch_model_async(_pid, _pname)
+                def _make_pick(_pid, _pname, _act):
+                    def _on_pick(_i, _it):
+                        if _act:
+                            return
+                        self.switch_model_async(_pid, _pname)
+                    return _on_pick
+
+                def _make_checked(_act):
+                    return lambda _it: _act
 
                 sub_items.append(MenuItem(
                     item_label,
-                    _on_pick,
-                    checked=(lambda _it, _act=is_act: _act),
+                    _make_pick(pid, pname, is_act),
+                    checked=_make_checked(is_act),
                     enabled=self._gw_online,
                 ))
             if not sub_items:
