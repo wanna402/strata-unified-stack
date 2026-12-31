@@ -43,25 +43,129 @@ def get_stop_targets(node_cfg=None):
     }
 
 
+def _engine_pid_file(runtime_dir=None):
+    return os.path.join(runtime_dir or os.path.join(BASE_DIR, "runtime"), "engine.pid")
+
+
+def _process_create_time(pid):
+    try:
+        import psutil
+        return round(float(psutil.Process(int(pid)).create_time()), 3)
+    except Exception:
+        return None
+
+
+def write_engine_pid(pid, port, runtime_dir=None):
+    """原子记录最新拉起的推理引擎 PID（含端口号与可选创建时间），便于停服与热切时完整清理。"""
+    p = int(pid or 0)
+    if p <= 0:
+        return
+    path = _engine_pid_file(runtime_dir)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    import json
+    payload = {
+        "pid": p,
+        "port": int(port or 0),
+        "created_at": _process_create_time(p),
+        "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    tmp = f"{path}.tmp.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+
+
+def read_engine_pid(runtime_dir=None):
+    path = _engine_pid_file(runtime_dir)
+    if not os.path.isfile(path):
+        return None
+    try:
+        import json
+        with open(path, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        if isinstance(d, dict) and int(d.get("pid") or 0) > 0:
+            return d
+    except Exception:
+        pass
+    return None
+
+
+def clear_engine_pid(expected_pid=None, runtime_dir=None):
+    path = _engine_pid_file(runtime_dir)
+    if not os.path.isfile(path):
+        return
+    if expected_pid is not None:
+        rec = read_engine_pid(runtime_dir)
+        if rec and int(rec.get("pid") or 0) != int(expected_pid):
+            return
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def kill_pid_tree(pid):
+    p = int(pid or 0)
+    if p <= 0 or p == os.getpid():
+        return False
+    if os.name == "nt":
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        res = subprocess.run(["taskkill", "/F", "/T", "/PID", str(p)], capture_output=True, timeout=10, creationflags=flags)
+        return res.returncode == 0
+    import signal
+    try:
+        os.kill(p, signal.SIGKILL)
+        return True
+    except ProcessLookupError:
+        return False
+
+
+def kill_recorded_engine_pid(runtime_dir=None):
+    """按 runtime/engine.pid 清理最新拉起的引擎进程树（校验创建时间防 PID 复用误杀）。"""
+    rec = read_engine_pid(runtime_dir)
+    if not rec:
+        return False
+    pid = int(rec.get("pid") or 0)
+    if pid <= 0 or pid == os.getpid():
+        clear_engine_pid(expected_pid=pid, runtime_dir=runtime_dir)
+        return False
+    rec_ct = rec.get("created_at")
+    if rec_ct is not None:
+        cur_ct = _process_create_time(pid)
+        if cur_ct is None:
+            clear_engine_pid(expected_pid=pid, runtime_dir=runtime_dir)
+            return False
+        if abs(cur_ct - float(rec_ct)) > 1.5:
+            clear_engine_pid(expected_pid=pid, runtime_dir=runtime_dir)
+            return False
+    killed = kill_pid_tree(pid)
+    if killed:
+        print(f"[STOP] 已结束记录的引擎进程树 PID={pid}", flush=True)
+    clear_engine_pid(expected_pid=pid, runtime_dir=runtime_dir)
+    return killed
+
+
 def kill_port(port):
     pids = set()
     try:
-        out = subprocess.run(["netstat", "-ano"], capture_output=True, text=True, timeout=10).stdout
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        out = subprocess.run(["netstat", "-ano"], capture_output=True, text=True, timeout=10, creationflags=flags).stdout
         for line in out.splitlines():
             parts = line.split()
-            if len(parts) >= 5 and parts[3] == "LISTENING" and parts[1].endswith(f":{port}"):
+            if len(parts) >= 5 and parts[3] == "LISTENING" and parts[1].rsplit(":", 1)[-1] == str(port) and parts[4].isdigit():
                 pids.add(parts[4])
     except Exception:
         pass
     for pid in pids:
         if pid != str(os.getpid()):
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True, timeout=10)
+            kill_pid_tree(pid)
             print(f"[STOP] 已结束端口 {port} 进程 PID={pid}", flush=True)
 
 
 def kill_strata_exes():
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     for proc_name in ("strata-q4-lite.exe", "strata.exe", "strata-vision.exe", "strata-glimmer.exe", "strata-muse.exe"):
-        subprocess.run(["taskkill", "/F", "/IM", proc_name], capture_output=True, timeout=10)
+        subprocess.run(["taskkill", "/F", "/IM", proc_name], capture_output=True, timeout=10, creationflags=flags)
 
 
 def stop_all():
@@ -75,6 +179,7 @@ def stop_all():
         print(f"[STOP] 正在停止侧挂服务 {name} (:{sp})...", flush=True)
         kill_port(sp)
     kill_port(eng_port)
+    kill_recorded_engine_pid()
     kill_strata_exes()
     time.sleep(0.5)
     print("[STOP] 所有服务已停止。", flush=True)

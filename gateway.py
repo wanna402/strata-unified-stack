@@ -26,6 +26,7 @@ import py_compile
 import re
 import secrets
 import select
+import signal
 import socket
 import subprocess
 import sys
@@ -43,6 +44,8 @@ if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
 import cluster_mesh as cm
+import launcher
+import stop_services
 from dashboard import render_dashboard_html
 
 if sys.platform == "win32":
@@ -1547,6 +1550,7 @@ class ConcurrencyQueue:
         self.aging_after = max(1, int(aging_after))
         self._lock = threading.Lock()
         self._qcond = threading.Condition()
+        self._paused = False
         self._waiters = []
         self._active_map = {}
         self._seq = 0
@@ -1808,7 +1812,34 @@ class ConcurrencyQueue:
             pass
         return None
 
+    def set_paused(self, paused):
+        """热切换期间暂停发放本地槽位，恢复后唤醒全部排队请求。"""
+        with self._qcond:
+            self._paused = bool(paused)
+            if not self._paused:
+                self._grant_locked()
+            self._qcond.notify_all()
+
+    def reset_backend_cache(self, model_name=None, total_ctx=None):
+        """热切换就绪后重置旧后端上下文/指标缓存，避免脏数据残留。"""
+        with self._lock:
+            if model_name:
+                self.current_model_alias = str(model_name)
+            if isinstance(total_ctx, int) and total_ctx > 0:
+                self.current_total_ctx = total_ctx
+            self._total_ctx_ts = 0.0
+            self._slot_ctx_ts = 0.0
+            self._slot_ctx_cache = 0
+            self._cached_status = None
+            self._cached_status_ts = 0.0
+            self._cached_metrics = {}
+            self._seen_req_ids.clear()
+            self._seen_req_id_set.clear()
+            self._last_timings_at = 0.0
+
     def _grant_locked(self):
+        if self._paused:
+            return 0
         granted = 0
         while self._waiters and self.active_text < self.max_slots:
             for w in self._waiters:
@@ -2016,6 +2047,25 @@ class ConcurrencyQueue:
     def get_dynamic_status(self, pruning_cfg=None):
         now = time.time()
         qsnap = self.snapshot()
+        with self._qcond:
+            is_paused = self._paused
+        if is_paused:
+            with self._lock:
+                fallback_ctx = self.current_total_ctx
+                mname = self.current_model_alias
+            guard_t, _ = cm.calc_context_guard_thresholds(fallback_ctx, pruning_cfg)
+            return {
+                "backend_online": False,
+                "model_name": mname,
+                "total_ctx": fallback_ctx,
+                "slot_ctx": fallback_ctx,
+                "guard_threshold": guard_t,
+                "text_active": 0,
+                "text_max": 0,
+                "active_prompt_tokens": 0,
+                "slots_detail": [],
+                **qsnap,
+            }
         try:
             v1 = self._get_json("/v1/status", timeout=0.9)
             slots_data = self._get_json("/slots", timeout=0.9)
@@ -4677,6 +4727,648 @@ class GatewayUpdateManager:
             )
 
 
+class EngineSwitchManager:
+    """不停网关（:8081）热切换推理引擎（:8083）管理器：互斥锁、优雅停机、调度保留、失败不崩网关。"""
+
+    def __init__(
+        self,
+        base_dir,
+        node_cfg,
+        backend_host="127.0.0.1",
+        backend_port=8083,
+        backend_api_key="",
+        active_profile_id="",
+        active_profile_name="",
+        queue=None,
+        gpu=None,
+        logs_dir=LOGS_DIR,
+        runtime_dir=RUNTIME_DIR,
+        on_switched=None,
+        stop_fn=None,
+        start_fn=None,
+        health_fn=None,
+        drain_timeout_s=10.0,
+        graceful_wait_s=None,
+        vram_wait_s=10.0,
+    ):
+        self.base_dir = base_dir
+        self.node_cfg = copy.deepcopy(node_cfg or {})
+        self.backend_host = str(backend_host or "127.0.0.1")
+        self.backend_port = int(backend_port or 8083)
+        self.backend_api_key = str(backend_api_key or "")
+        self.queue = queue
+        self.gpu = gpu
+        self.logs_dir = logs_dir
+        self.runtime_dir = runtime_dir
+        self.on_switched = on_switched
+        self._stop_fn = stop_fn
+        self._start_fn = start_fn
+        self._health_fn = health_fn
+        self.drain_timeout_s = max(0.0, float(drain_timeout_s))
+        self.graceful_wait_s = float(graceful_wait_s if graceful_wait_s is not None else (5.0 if os.name == "nt" else 10.0))
+        self.vram_wait_s = max(0.0, float(vram_wait_s))
+
+        self._lock = threading.Lock()
+        self._switch_lock = threading.Lock()
+        self._ready_event = threading.Event()
+        self._ready_event.set()
+        self._proc = None
+
+        pid, pname = self._resolve_initial_active(self.node_cfg, active_profile_id, active_profile_name)
+        self.active_profile_id = pid
+        self.active_profile_name = pname
+        self._state = {
+            "switch_state": "idle",  # idle | switching | error
+            "switch_seq": 0,
+            "progress": 0,
+            "step": "idle",
+            "message": "就绪",
+            "error": "",
+            "target_profile_id": "",
+            "target_profile_name": "",
+            "started_at": 0.0,
+            "finished_at": 0.0,
+            "elapsed_s": 0.0,
+        }
+
+    def _read_active_backend_file(self):
+        ab = os.path.join(self.runtime_dir, "active_backend.json")
+        if not os.path.isfile(ab):
+            return {}
+        try:
+            with open(ab, "r", encoding="utf-8-sig") as f:
+                d = json.load(f)
+            return d if isinstance(d, dict) else {}
+        except Exception:
+            return {}
+
+    def _resolve_initial_active(self, node_cfg, active_profile_id="", active_profile_name=""):
+        profiles = launcher.get_engine_profiles(node_cfg)
+        mdl = node_cfg.get("model") or {}
+        if not profiles:
+            return (
+                str(active_profile_id or mdl.get("id") or mdl.get("local_model_id") or "default"),
+                str(active_profile_name or mdl.get("name") or mdl.get("local_model_id") or "local-model"),
+            )
+        ab = self._read_active_backend_file()
+        candidates = [
+            str(active_profile_id or "").strip(),
+            str(ab.get("profile_id") or "").strip(),
+            str(ab.get("model_name") or "").strip(),
+            str(mdl.get("local_model_id") or "").strip(),
+            str(mdl.get("name") or "").strip(),
+        ]
+        for cand in candidates:
+            if not cand:
+                continue
+            low = cand.lower()
+            for p in profiles:
+                for k in ("id", "name", "local_model_id"):
+                    if str(p.get(k) or "").strip().lower() == low:
+                        return str(p.get("id") or ""), str(p.get("name") or p.get("local_model_id") or p.get("id") or "")
+        p0 = profiles[0]
+        return str(p0.get("id") or ""), str(p0.get("name") or p0.get("local_model_id") or p0.get("id") or "")
+
+    def _load_fresh_config(self):
+        try:
+            return cm.load_node_config(self.base_dir)
+        except Exception:
+            return copy.deepcopy(self.node_cfg), {}, cm.load_model_profiles(self.base_dir)
+
+    def _build_safe_profiles(self, node_cfg, active_id):
+        raw_profs = launcher.get_engine_profiles(node_cfg)
+        mdl = node_cfg.get("model") or {}
+        eng = node_cfg.get("engine") or {}
+        profiles_doc = cm.load_model_profiles(self.base_dir)
+        out = []
+        if raw_profs:
+            for p in raw_profs:
+                pid = str(p.get("id") or "")
+                pname = str(p.get("name") or p.get("local_model_id") or pid)
+                local_mid = str(p.get("local_model_id") or (p.get("model") or {}).get("local_model_id") or pname)
+                ctx_v = int(p.get("max_context") or (p.get("model") or {}).get("max_context") or mdl.get("max_context") or 0)
+                arch_v = str(p.get("arch") or (p.get("model") or {}).get("arch") or mdl.get("arch") or "")
+                mode_v = str((p.get("engine") or {}).get("mode") or eng.get("mode") or "strata").lower()
+                fam_id, _ = cm.match_model_profile(pname or local_mid, profiles_doc)
+                out.append({
+                    "id": pid,
+                    "name": pname,
+                    "local_model_id": local_mid,
+                    "max_context": ctx_v,
+                    "arch": arch_v,
+                    "family": fam_id,
+                    "mode": mode_v,
+                    "summary": launcher._extract_profile_summary(p, node_cfg),
+                    "active": bool(active_id and pid.lower() == active_id.lower()),
+                })
+            return out
+        pname = str(mdl.get("name") or mdl.get("local_model_id") or "local-model")
+        pid = str(active_id or mdl.get("id") or mdl.get("local_model_id") or "default")
+        fam_id, _ = cm.match_model_profile(pname, profiles_doc)
+        return [{
+            "id": pid,
+            "name": pname,
+            "local_model_id": str(mdl.get("local_model_id") or pname),
+            "max_context": int(mdl.get("max_context") or 0),
+            "arch": str(mdl.get("arch") or ""),
+            "family": fam_id,
+            "mode": str(eng.get("mode") or "strata").lower(),
+            "summary": "",
+            "active": True,
+        }]
+
+    def _find_profile(self, node_cfg, selector):
+        sel = str(selector or "").strip().lower()
+        if not sel:
+            return None
+        profiles = launcher.get_engine_profiles(node_cfg)
+        for field in ("id", "name", "local_model_id"):
+            for p in profiles:
+                if str(p.get(field) or "").strip().lower() == sel:
+                    return p
+        if not profiles:
+            mdl = node_cfg.get("model") or {}
+            cands = {
+                str(mdl.get("id") or "").strip().lower(),
+                str(mdl.get("name") or "").strip().lower(),
+                str(mdl.get("local_model_id") or "").strip().lower(),
+            }
+            if sel in cands and sel:
+                return {"id": str(mdl.get("id") or sel), "name": str(mdl.get("name") or sel)}
+        return None
+
+    def _probe_json_path(self, path, timeout_s=0.7):
+        hdrs = {}
+        if self.backend_api_key:
+            hdrs["Authorization"] = f"Bearer {self.backend_api_key}"
+        url = f"http://{self.backend_host}:{self.backend_port}{path}"
+        try:
+            req = urllib.request.Request(url, headers=hdrs, method="GET")
+            with _LOCAL_OPENER.open(req, timeout=timeout_s) as r:
+                if r.status == 200:
+                    raw = r.read().decode("utf-8", errors="replace")
+                    try:
+                        json.loads(raw)
+                    except Exception:
+                        pass
+                    return True
+        except Exception:
+            pass
+        return False
+
+    def _probe_backend_online(self, ready_paths=None, timeout_s=0.7):
+        if self._health_fn is not None:
+            try:
+                return bool(self._health_fn())
+            except Exception:
+                return False
+        if not launcher.is_port_open(self.backend_port, self.backend_host):
+            return False
+        paths = [str(p).strip() for p in (ready_paths or ("/health", "/v1/models")) if str(p).strip()]
+        for rp in paths:
+            if self._probe_json_path(rp, timeout_s=timeout_s):
+                return True
+        return False
+
+    def _set(self, **kwargs):
+        with self._lock:
+            self._state.update(kwargs)
+
+    def snapshot(self):
+        with self._lock:
+            out = dict(self._state)
+            out["active_profile_id"] = self.active_profile_id
+            out["active_profile_name"] = self.active_profile_name
+            return out
+
+    def is_switching(self):
+        with self._lock:
+            return self._state["switch_state"] == "switching"
+
+    def error_message(self):
+        with self._lock:
+            return str(self._state.get("error") or self._state.get("message") or "切换失败")
+
+    def wait_if_switching(self, timeout_s=60.0, client_sock=None):
+        """请求到达时若正在热切，挂起等待就绪或及时响应断连/失败/超时。"""
+        if not self.is_switching():
+            return "ready"
+        deadline = time.monotonic() + max(1.0, float(timeout_s))
+        while not self._ready_event.is_set():
+            if _client_sock_eof(client_sock):
+                return "disconnected"
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return "timeout"
+            self._ready_event.wait(min(0.2, rem))
+        with self._lock:
+            return "error" if self._state["switch_state"] == "error" else "ready"
+
+    def summary_payload(self, backend_online=True):
+        """供 /v1/stats 使用的轻量快照（不触发磁盘重载或后端探测）。"""
+        snap = self.snapshot()
+        sw_st = snap["switch_state"]
+        if sw_st == "switching":
+            eng_st = "switching"
+        elif sw_st == "error" or not backend_online:
+            eng_st = "error"
+        else:
+            eng_st = "running"
+        snap["engine_state"] = eng_st
+        return snap
+
+    def get_status_payload(self):
+        base_cfg, _prof, _doc = self._load_fresh_config()
+        snap = self.snapshot()
+        sw_st = snap["switch_state"]
+        if sw_st == "switching":
+            backend_online = False
+            eng_st = "switching"
+        else:
+            backend_online = self._probe_backend_online(timeout_s=0.6)
+            eng_st = "running" if (backend_online and sw_st != "error") else "error"
+        labels = {"running": "运行中", "switching": "切换中", "error": "异常"}
+        with self._lock:
+            cur_cfg = copy.deepcopy(self.node_cfg)
+        mdl = cur_cfg.get("model") or {}
+        meta = cur_cfg.get("_meta") or {}
+        profiles = self._build_safe_profiles(base_cfg, snap["active_profile_id"])
+        return {
+            **snap,
+            "engine_state": eng_st,
+            "status_label": labels[eng_st],
+            "backend_online": backend_online,
+            "active_model_name": str(mdl.get("name") or snap["active_profile_name"] or ""),
+            "active_local_model_id": str(mdl.get("local_model_id") or mdl.get("name") or ""),
+            "active_max_context": int(mdl.get("max_context") or 0),
+            "active_family": str(meta.get("model_family") or ""),
+            "profiles": profiles,
+        }
+
+    def start_switch(self, selector):
+        sel = str(selector or "").strip()
+        if not sel:
+            return {"ok": False, "code": 400, "error": "缺少目标模型档案参数 profile"}
+        base_cfg, _prof, profiles_doc = self._load_fresh_config()
+        target = self._find_profile(base_cfg, sel)
+        if target is None:
+            return {"ok": False, "code": 404, "error": f"未找到模型档案: {sel}"}
+
+        if not self._switch_lock.acquire(blocking=False):
+            return {
+                "ok": False,
+                "code": 409,
+                "already_switching": True,
+                "error": "正在切换模型，请勿重复操作",
+                "status": self.snapshot(),
+            }
+        try:
+            target_id = str(target.get("id") or "")
+            target_name = str(target.get("name") or target.get("local_model_id") or target_id)
+            with self._lock:
+                is_same = bool(self.active_profile_id and target_id.lower() == self.active_profile_id.lower())
+                cur_sw = self._state["switch_state"]
+            if is_same and cur_sw != "error" and self._probe_backend_online(timeout_s=0.6):
+                self._switch_lock.release()
+                return {
+                    "ok": True,
+                    "started": False,
+                    "already_active": True,
+                    "status": self.get_status_payload(),
+                }
+            with self._lock:
+                self._state["switch_seq"] += 1
+                self._state.update({
+                    "switch_state": "switching",
+                    "progress": 5,
+                    "step": "draining",
+                    "message": f"正在准备切换为 {target_name}...",
+                    "error": "",
+                    "target_profile_id": target_id,
+                    "target_profile_name": target_name,
+                    "started_at": time.time(),
+                    "finished_at": 0.0,
+                    "elapsed_s": 0.0,
+                })
+                snap = dict(self._state)
+                snap["active_profile_id"] = self.active_profile_id
+                snap["active_profile_name"] = self.active_profile_name
+            self._ready_event.clear()
+            if self.queue is not None:
+                self.queue.set_paused(True)
+            t = threading.Thread(
+                target=self._run_switch,
+                args=(base_cfg, profiles_doc, target, target_id, target_name),
+                daemon=True,
+                name="gw-model-switch",
+            )
+            t.start()
+            return {"ok": True, "started": True, "already_active": False, "status": snap}
+        except Exception as exc:
+            if self.queue is not None:
+                self.queue.set_paused(False)
+            self._ready_event.set()
+            self._switch_lock.release()
+            return {"ok": False, "code": 500, "error": f"启动切换任务失败: {exc}"}
+
+    def _find_port_pids(self, port):
+        pids = set()
+        if os.name == "nt":
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            try:
+                out = subprocess.run(["netstat", "-ano"], capture_output=True, text=True, timeout=10, creationflags=flags).stdout
+                for line in out.splitlines():
+                    parts = line.split()
+                    if len(parts) >= 5 and parts[3] == "LISTENING" and parts[1].rsplit(":", 1)[-1] == str(port) and parts[4].isdigit():
+                        pids.add(int(parts[4]))
+            except Exception:
+                pass
+        return pids
+
+    def _pid_alive(self, pid):
+        p = int(pid or 0)
+        if p <= 0:
+            return False
+        try:
+            import psutil
+            return psutil.pid_exists(p) and psutil.Process(p).status() != psutil.STATUS_ZOMBIE
+        except Exception:
+            pass
+        if os.name == "nt":
+            try:
+                flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                out = subprocess.run(["tasklist", "/FI", f"PID eq {p}", "/NH"], capture_output=True, text=True, timeout=5, creationflags=flags).stdout
+                return str(p) in out
+            except Exception:
+                return False
+        try:
+            os.kill(p, 0)
+            return True
+        except OSError:
+            return False
+
+    def _get_vram_used_mb(self):
+        if self.gpu is None:
+            return 0
+        try:
+            st = self.gpu.get_status()
+            return int(st.get("vram_used_mb") or 0) if st.get("available") else 0
+        except Exception:
+            return 0
+
+    def _stop_old_engine(self):
+        if self._stop_fn is not None:
+            self._stop_fn(self.backend_port)
+            with self._lock:
+                self._proc = None
+            return
+        targets = set(self._find_port_pids(self.backend_port))
+        with self._lock:
+            owned_proc = self._proc
+        if owned_proc is not None and owned_proc.poll() is None:
+            targets.add(int(owned_proc.pid))
+        rec = stop_services.read_engine_pid(self.runtime_dir)
+        if rec:
+            rec_pid = int(rec.get("pid") or 0)
+            rec_ct = rec.get("created_at")
+            if rec_pid > 0 and rec_pid != os.getpid():
+                if rec_ct is None:
+                    targets.add(rec_pid)
+                else:
+                    cur_ct = stop_services._process_create_time(rec_pid)
+                    if cur_ct is not None and abs(cur_ct - float(rec_ct)) <= 1.5:
+                        targets.add(rec_pid)
+        targets.discard(os.getpid())
+        targets = {p for p in targets if p > 0}
+        pre_vram = self._get_vram_used_mb()
+
+        # 先尝试优雅停止（Windows 对独立进程组发 CTRL_BREAK_EVENT，POSIX 发 SIGTERM）
+        if targets:
+            LOG.write_line("gateway", f"[SWITCH] 正在优雅停止旧 :{self.backend_port} 引擎进程 pids={sorted(targets)}")
+            if os.name == "nt":
+                if owned_proc is not None and owned_proc.poll() is None and owned_proc.pid != os.getpid():
+                    try:
+                        os.kill(owned_proc.pid, signal.CTRL_BREAK_EVENT)
+                    except Exception:
+                        pass
+            else:
+                for pid in sorted(targets):
+                    try:
+                        os.kill(pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+            deadline = time.monotonic() + self.graceful_wait_s
+            while time.monotonic() < deadline:
+                port_open = launcher.is_port_open(self.backend_port, self.backend_host)
+                alive = [p for p in targets if self._pid_alive(p)]
+                if not port_open and not alive:
+                    break
+                time.sleep(0.25)
+
+        # 超时或仍存在残留监听时强制按进程树清理
+        leftover = set(self._find_port_pids(self.backend_port)) | {p for p in targets if self._pid_alive(p)}
+        leftover.discard(os.getpid())
+        for pid in sorted(leftover):
+            LOG.write_line("gateway", f"[SWITCH] 优雅停止超时，强制清理进程树 PID={pid}")
+            stop_services.kill_pid_tree(pid)
+
+        port_deadline = time.monotonic() + 10.0
+        while launcher.is_port_open(self.backend_port, self.backend_host) and time.monotonic() < port_deadline:
+            time.sleep(0.2)
+        if os.name == "nt" and launcher.is_port_open(self.backend_port, self.backend_host):
+            stop_services.kill_strata_exes()
+            extra_dl = time.monotonic() + 5.0
+            while launcher.is_port_open(self.backend_port, self.backend_host) and time.monotonic() < extra_dl:
+                time.sleep(0.2)
+        if launcher.is_port_open(self.backend_port, self.backend_host):
+            raise RuntimeError(f"端口 :{self.backend_port} 仍被占用，旧引擎未能退出")
+
+        # 确认显存回落（设上限避免桌面程序占用显存时永久阻塞）
+        if pre_vram > 4096 and self.vram_wait_s > 0:
+            target_vram = max(2048, int(pre_vram * 0.45))
+            v_dl = time.monotonic() + self.vram_wait_s
+            while time.monotonic() < v_dl:
+                cur_vram = self._get_vram_used_mb()
+                if cur_vram <= target_vram:
+                    break
+                time.sleep(0.5)
+            else:
+                if os.name == "nt":
+                    stop_services.kill_strata_exes()
+                    time.sleep(1.0)
+
+        stop_services.clear_engine_pid(runtime_dir=self.runtime_dir)
+        with self._lock:
+            self._proc = None
+
+    def _read_log_tail(self, log_path, start_offset=0, max_chars=700):
+        if not log_path or not os.path.isfile(log_path):
+            return ""
+        try:
+            with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+                if start_offset > 0:
+                    f.seek(start_offset)
+                txt = f.read()
+            lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+            return " | ".join(lines[-8:])[-max_chars:]
+        except Exception:
+            return ""
+
+    def _start_new_engine(self, eff_cfg, spec):
+        if self._start_fn is not None:
+            return self._start_fn(eff_cfg, spec)
+        if spec["mode"] == "strata" and spec["server_py"] and not os.path.isfile(spec["server_py"]):
+            raise RuntimeError(f"未找到引擎服务入口: {spec['server_py']}")
+        if not spec["cmd"]:
+            raise RuntimeError(f"engine.mode={spec['mode']} 未配置启动命令 cmd")
+        os.makedirs(self.logs_dir, exist_ok=True)
+        log_path = os.path.join(self.logs_dir, f"{self.backend_port}_{spec['mode']}_{time.strftime('%Y%m%d')}.log")
+        log_fh = open(log_path, "a", encoding="utf-8", errors="replace")
+        start_offset = 0
+        try:
+            start_offset = log_fh.tell()
+            log_fh.write(f"\n--- [hot-switch {time.strftime('%Y-%m-%d %H:%M:%S')}] cmd={spec['cmd']} ---\n")
+            log_fh.flush()
+            eng = eff_cfg.get("engine") or {}
+            low_prio = bool(eng.get("low_priority", True))
+            reserve_cores = int(eng.get("reserve_cores", 2))
+            kw = {
+                "cwd": spec["cwd"],
+                "env": spec["env"],
+                "stdin": subprocess.DEVNULL,
+                "stdout": log_fh,
+                "stderr": subprocess.STDOUT,
+            }
+            if os.name == "nt":
+                flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                if low_prio:
+                    flags |= launcher.BELOW_NORMAL_PRIORITY_CLASS
+                kw["creationflags"] = flags
+            else:
+                kw["start_new_session"] = True
+            proc = subprocess.Popen(spec["cmd"], **kw)
+            launcher._apply_engine_process_limits(
+                proc,
+                low_priority=low_prio,
+                reserve_cores=reserve_cores,
+                log_fn=lambda m: LOG.write_line("gateway", f"[SWITCH] {m}"),
+            )
+            stop_services.write_engine_pid(proc.pid, self.backend_port, runtime_dir=self.runtime_dir)
+            with self._lock:
+                self._proc = proc
+            return proc, log_path, start_offset
+        finally:
+            try:
+                log_fh.close()
+            except Exception:
+                pass
+
+    def _run_switch(self, base_cfg, profiles_doc, target_profile, target_id, target_name):
+        t_start = time.monotonic()
+        try:
+            LOG.write_line("gateway", f"[SWITCH] 开始热切换模型 -> id={target_id} name={target_name}")
+            # 1) 排空在途请求（有超时保护）
+            if self.queue is not None and self.drain_timeout_s > 0:
+                drain_dl = time.monotonic() + self.drain_timeout_s
+                while time.monotonic() < drain_dl:
+                    act_n = int(self.queue.snapshot().get("active_text") or 0)
+                    if act_n <= 0:
+                        break
+                    self._set(progress=10, step="draining", message=f"等待 {act_n} 个在途请求完成...")
+                    time.sleep(0.2)
+
+            # 2) 优雅停止旧 :8083 进程并确认端口/显存释放
+            self._set(progress=25, step="stopping", message=f"正在停止旧 :{self.backend_port} 引擎...")
+            self._stop_old_engine()
+
+            # 3) 从全新基础配置合并目标档案（严防上一模型参数泄漏）
+            self._set(progress=42, step="starting", message=f"正在启动 {target_name}...")
+            eff_cfg = launcher.apply_engine_profile(base_cfg, target_profile)
+            write_files = self._start_fn is None
+            spec = launcher.build_engine_command_and_config(eff_cfg, write_files=write_files)
+            proc, log_path, start_offset = self._start_new_engine(eff_cfg, spec)
+
+            # 4) 轮询健康检查等待新引擎就绪
+            ready_paths = spec.get("ready_paths") or ["/health", "/v1/models"]
+            ready_timeout_s = max(10, int(spec.get("ready_timeout_s") or 120))
+            poll_dl = time.monotonic() + ready_timeout_s
+            while time.monotonic() < poll_dl:
+                if proc is not None and proc.poll() is not None:
+                    stop_services.clear_engine_pid(expected_pid=proc.pid, runtime_dir=self.runtime_dir)
+                    tail = self._read_log_tail(log_path, start_offset)
+                    raise RuntimeError(f"新引擎退出 code={proc.returncode}" + (f" | {tail}" if tail else ""))
+                if self._probe_backend_online(ready_paths=ready_paths, timeout_s=0.8):
+                    break
+                el = time.monotonic() - t_start
+                pct = min(92, 50 + int(el / max(1.0, float(ready_timeout_s)) * 42))
+                self._set(progress=pct, step="health_check", message=f"等待 {target_name} 就绪 ({int(el)}s)...")
+                time.sleep(0.4)
+            else:
+                if proc is not None and proc.poll() is None:
+                    LOG.write_line("gateway", f"[SWITCH] 健康检查超时，清理挂起的新引擎进程树 PID={proc.pid}")
+                    stop_services.kill_pid_tree(proc.pid)
+                    stop_services.clear_engine_pid(expected_pid=proc.pid, runtime_dir=self.runtime_dir)
+                    with self._lock:
+                        if self._proc is proc:
+                            self._proc = None
+                tail = self._read_log_tail(log_path, start_offset)
+                raise RuntimeError(f"等待 :{self.backend_port} 健康检查超时 ({ready_timeout_s}s)" + (f" | {tail}" if tail else ""))
+
+            # 5) 就绪后原子切换运行态配置与元数据
+            mdl = eff_cfg.get("model") or {}
+            mdl_name = str(mdl.get("name") or mdl.get("local_model_id") or target_name)
+            fam_id, new_profile = cm.match_model_profile(mdl_name, profiles_doc)
+            eff_cfg.setdefault("_meta", {})["model_family"] = fam_id
+            eff_cfg["_meta"]["capability_tags"] = list(new_profile.get("capability_tags") or [])
+            eff_ctx = int(mdl.get("max_context") or 131072)
+            launcher.write_active_backend(mdl_name, eff_ctx, profile_id=target_id, runtime_dir=self.runtime_dir)
+            os.environ["STRATA_ACTIVE_PROFILE"] = target_id
+            if callable(self.on_switched):
+                self.on_switched(eff_cfg, new_profile, target_id, target_name)
+            with self._lock:
+                self.node_cfg = copy.deepcopy(eff_cfg)
+                self.active_profile_id = target_id
+                self.active_profile_name = target_name
+            elapsed = round(time.monotonic() - t_start, 1)
+            self._set(
+                switch_state="idle",
+                progress=100,
+                step="ready",
+                message=f"已切换为 {target_name}（{elapsed}s）",
+                error="",
+                finished_at=time.time(),
+                elapsed_s=elapsed,
+            )
+            LOG.write_line("gateway", f"[SWITCH-OK] 已切换为 id={target_id} name={target_name} ctx={eff_ctx} family={fam_id} elapsed={elapsed}s")
+        except Exception as exc:
+            elapsed = round(time.monotonic() - t_start, 1)
+            err_txt = f"{type(exc).__name__}: {exc}"[:500] if not isinstance(exc, RuntimeError) else str(exc)[:500]
+            LOG.write_line("gateway", f"[SWITCH-ERR] 目标={target_name}({target_id}) 耗时={elapsed}s err={err_txt}")
+            self._set(
+                switch_state="error",
+                step="error",
+                message=f"切换至 {target_name} 失败",
+                error=err_txt,
+                finished_at=time.time(),
+                elapsed_s=elapsed,
+            )
+        finally:
+            if self.queue is not None:
+                self.queue.set_paused(False)
+            self._ready_event.set()
+            self._switch_lock.release()
+
+    def stop_owned_engine(self):
+        """仅在网关收到前台 Ctrl+C 退出时清理当前由网关热切拉起的引擎进程树（不影响无 /T 的网关更新重启）。"""
+        with self._lock:
+            proc = self._proc
+            self._proc = None
+        if proc is not None and proc.poll() is None:
+            LOG.write_line("gateway", f"[SWITCH] 网关退出，清理当前引擎进程树 PID={proc.pid}")
+            stop_services.kill_pid_tree(proc.pid)
+            stop_services.clear_engine_pid(expected_pid=proc.pid, runtime_dir=self.runtime_dir)
+
+
 class ExclusiveThreadingHTTPServer(ThreadingMixIn, HTTPServer):
     daemon_threads = True
     allow_reuse_address = os.name != "nt"
@@ -4691,7 +5383,7 @@ class ExclusiveThreadingHTTPServer(ThreadingMixIn, HTTPServer):
 
 
 class StrataGatewayServer(ExclusiveThreadingHTTPServer):
-    def __init__(self, server_address, handler_cls, node_cfg, profile, profiles_doc, base_dir=BASE_DIR):
+    def __init__(self, server_address, handler_cls, node_cfg, profile, profiles_doc, base_dir=BASE_DIR, active_profile_id="", active_profile_name=""):
         self.base_dir = base_dir
         self.node_cfg = node_cfg
         self.profile = profile
@@ -4735,6 +5427,20 @@ class StrataGatewayServer(ExclusiveThreadingHTTPServer):
         self.ctx_guard = ContextGuard(self.backend_host, self.backend_port, self.backend_api_key, self.pruning_cfg)
         self.prefix_diag = PrefixDiagnostics()
         self.mesh = cm.ClusterMesh(node_cfg, base_dir=base_dir)
+        self.switcher = EngineSwitchManager(
+            base_dir=base_dir,
+            node_cfg=node_cfg,
+            backend_host=self.backend_host,
+            backend_port=self.backend_port,
+            backend_api_key=self.backend_api_key,
+            active_profile_id=active_profile_id,
+            active_profile_name=active_profile_name,
+            queue=self.queue,
+            gpu=self.gpu,
+            logs_dir=LOGS_DIR,
+            runtime_dir=RUNTIME_DIR,
+            on_switched=self.apply_switched_model,
+        )
         self.boot_id = secrets.token_hex(8)
         listen_port = int(net.get("listen_port", 8081))
         self.updater = GatewayUpdateManager(
@@ -4751,14 +5457,31 @@ class StrataGatewayServer(ExclusiveThreadingHTTPServer):
         self.recent = []
         super().__init__(server_address, handler_cls)
 
+    def apply_switched_model(self, eff_cfg, new_profile, profile_id, profile_name):
+        """热切换就绪回调：原子更新网关、难度引擎、队列缓存与 Mesh 本地视图。"""
+        mdl = eff_cfg.get("model") or {}
+        mdl_name = str(mdl.get("name") or mdl.get("local_model_id") or profile_name)
+        eff_ctx = int(mdl.get("max_context") or 131072)
+        with self.runtime_lock:
+            self.node_cfg = copy.deepcopy(eff_cfg)
+            self.profile = copy.deepcopy(new_profile or {})
+            self.default_max_tokens = int((new_profile or {}).get("default_max_tokens") or 24576)
+        with self.difficulty._lock:
+            self.difficulty.profile = copy.deepcopy(new_profile or {})
+            self.difficulty._conv_effort.clear()
+        self.queue.reset_backend_cache(model_name=mdl_name, total_ctx=eff_ctx)
+        with self.mesh._lock:
+            self.mesh.node_cfg = copy.deepcopy(eff_cfg)
+
     def local_cluster_status(self, conc=None, sm=None, spd=None):
         st = conc if isinstance(conc, dict) else self.queue.get_dynamic_status(self.pruning_cfg)
         eff_sm = sm if isinstance(sm, dict) else self.queue.get_strata_metrics()
         eff_spd = spd if isinstance(spd, dict) else self.speed.summary(model=st["model_name"])
         _pre_disp, dec_disp = _resolve_display_speed(eff_sm, eff_spd)
+        is_sw = self.switcher.is_switching() if hasattr(self, "switcher") else False
         return self.mesh.build_local_status(
-            backend_online=st["backend_online"],
-            is_idle=(not self.queue.is_busy()) and st["text_active"] == 0,
+            backend_online=(False if is_sw else st["backend_online"]),
+            is_idle=(False if is_sw else ((not self.queue.is_busy()) and st["text_active"] == 0)),
             queue_length=st["queue_length"],
             active_holder=st["active_holder"],
             slot_ctx=st["slot_ctx"],
@@ -4965,32 +5688,35 @@ class GatewayHandler(BaseHTTPRequestHandler):
         res = self._auth_full(is_mesh_verified=False)
         return (res[0], res[1]["client_label"]) if res is not None else None
 
-    def _check_update_access(self, require_confirm=False):
+    def _check_mgmt_access(self, require_confirm=False, confirm_header="X-Strata-Update-Confirm"):
         client_ip = self.client_address[0] if self.client_address else ""
         if not _is_private_or_local_ip(client_ip):
-            self._send_error_json(403, "仅允许本机回环或私有局域网访问更新接口")
+            self._send_error_json(403, "仅允许本机回环或私有局域网访问管理接口")
             return False
         if not require_confirm:
             return True
-        if str(self.headers.get("X-Strata-Update-Confirm") or "").strip() != "1":
-            self._send_error_json(403, "缺少更新确认请求头 X-Strata-Update-Confirm: 1")
+        if str(self.headers.get(confirm_header) or "").strip() != "1":
+            self._send_error_json(403, f"缺少确认请求头 {confirm_header}: 1")
             return False
         sec_site = str(self.headers.get("Sec-Fetch-Site") or "").strip().lower()
         if sec_site and sec_site not in ("same-origin", "none"):
-            self._send_error_json(403, "拒绝跨站更新请求")
+            self._send_error_json(403, "拒绝跨站管理请求")
             return False
         host_hdr = str(self.headers.get("Host") or "").strip()
         origin = self.headers.get("Origin")
         referer = self.headers.get("Referer")
         if origin is not None:
             if not _is_same_origin_url(origin, host_hdr):
-                self._send_error_json(403, "拒绝跨源更新请求（Origin 不匹配）")
+                self._send_error_json(403, "拒绝跨源管理请求（Origin 不匹配）")
                 return False
         elif referer is not None:
             if not _is_same_origin_url(referer, host_hdr):
-                self._send_error_json(403, "拒绝跨源更新请求（Referer 不匹配）")
+                self._send_error_json(403, "拒绝跨源管理请求（Referer 不匹配）")
                 return False
         return True
+
+    def _check_update_access(self, require_confirm=False):
+        return self._check_mgmt_access(require_confirm=require_confirm, confirm_header="X-Strata-Update-Confirm")
 
     def do_OPTIONS(self):
         self.send_response(204)
@@ -5006,9 +5732,11 @@ class GatewayHandler(BaseHTTPRequestHandler):
         if path in ("/health", "/api/health", "/ping"):
             st = srv.queue.get_dynamic_status(srv.pruning_cfg)
             vs = srv.mesh.get_version_state()
+            sw = srv.switcher.summary_payload(backend_online=st["backend_online"])
             self._send_json(200, {
                 "status": "ok", "service": "strata-gateway",
                 "node_id": srv.node_cfg.get("node_id"), "backend_up": st["backend_online"],
+                "engine_state": sw["engine_state"],
                 "model": st["model_name"], "version": vs["running_version"],
                 "disk_version": vs["disk_version"], "core_sha256": vs["running_core_sha256"],
                 "disk_core_sha256": vs["disk_core_sha256"], "pending_restart": vs["pending_restart"],
@@ -5058,6 +5786,12 @@ class GatewayHandler(BaseHTTPRequestHandler):
             self._send_json(200, srv.updater.status_payload())
             return
 
+        if path == "/api/models/profiles":
+            if not self._check_mgmt_access(require_confirm=False):
+                return
+            self._send_json(200, srv.switcher.get_status_payload())
+            return
+
         if path == "/api/ports":
             st = srv.queue.get_dynamic_status(srv.pruning_cfg)
             port_l = int((srv.node_cfg.get("network") or {}).get("listen_port", 8081))
@@ -5080,7 +5814,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 local_ctx=st["slot_ctx"] or mdl.get("max_context", 131072),
                 virtual_profiles=srv.profiles_doc.get("virtual_profiles"),
                 vision_enabled=vis_en,
-                backend_online=st["backend_online"],
+                backend_online=(False if srv.switcher.is_switching() else st["backend_online"]),
                 local_family=(srv.node_cfg.get("_meta") or {}).get("model_family", ""),
             )
             self._send_json(200, payload)
@@ -5121,12 +5855,14 @@ class GatewayHandler(BaseHTTPRequestHandler):
             spd["prefill_display_tps"] = pre_disp
             spd["decode_display_tps"] = dec_disp
             lstat = srv.local_cluster_status(conc=conc, sm=sm, spd=spd)
+            sw_sum = srv.switcher.summary_payload(backend_online=conc["backend_online"])
             ac = srv.auto_counts.snapshot()
             with srv.runtime_lock:
                 rt = dict(srv.runtime_stats)
                 rec = list(reversed(srv.recent[-25:]))
             self._send_json(200, {
                 "status": "ok", "today": today, "month": month,
+                "engine_state": sw_sum["engine_state"], "switch": sw_sum,
                 "model_family": (srv.node_cfg.get("_meta") or {}).get("model_family"),
                 "git_commit": lstat["git_commit"], "git_dirty": lstat["git_dirty"],
                 "version": lstat["version"], "disk_version": lstat["disk_version"],
@@ -5324,6 +6060,42 @@ class GatewayHandler(BaseHTTPRequestHandler):
             res = srv.updater.start(force=force)
             self._send_json(200, res)
             return
+        if path == "/api/models/switch":
+            if not self._check_mgmt_access(require_confirm=True, confirm_header="X-Strata-Switch-Confirm"):
+                return
+            try:
+                raw_body = self._read_body()
+                payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+            except Exception as e:
+                self._send_error_json(400, f"Invalid JSON body: {e}")
+                return
+            if not isinstance(payload, dict):
+                self._send_error_json(400, "Request body must be a JSON object")
+                return
+            extra_keys = [k for k in payload.keys() if k != "profile"]
+            if extra_keys:
+                self._send_error_json(400, f"不接受额外参数: {', '.join(extra_keys)}")
+                return
+            profile_sel = payload.get("profile")
+            if not isinstance(profile_sel, str) or not profile_sel.strip():
+                self._send_error_json(400, "profile 必须为非空字符串")
+                return
+            res = srv.switcher.start_switch(profile_sel)
+            if not res.get("ok"):
+                code = int(res.get("code") or 500)
+                body_out = {"started": False, "error": {"message": res.get("error") or "切换失败", "type": "gateway_error", "code": code}}
+                if res.get("already_switching"):
+                    body_out["already_switching"] = True
+                if "status" in res:
+                    body_out["status"] = res["status"]
+                self._send_json(code, body_out)
+                return
+            self._send_json(200, {
+                "started": bool(res.get("started")),
+                "already_active": bool(res.get("already_active")),
+                "status": res.get("status"),
+            })
+            return
         # 任何携带跨机标识或跳数头的 POST 请求，必须先通过恒定时间 cluster_id + secret 双向校验
         is_mesh_req = any(self.headers.get(h) for h in ("X-Strata-Hop", "X-Cluster-ID", "X-Cluster-Token", "X-Strata-Origin-Node"))
         if is_mesh_req:
@@ -5437,6 +6209,9 @@ class GatewayHandler(BaseHTTPRequestHandler):
 
         # count_tokens 直通
         if path == "/v1/messages/count_tokens":
+            if srv.switcher.is_switching():
+                self._send_error_json(503, "模型热切换中，请稍后重试")
+                return
             self._forward_raw_simple(path, raw_body)
             return
 
@@ -5501,6 +6276,37 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 origin_key=kid,
             )
             return
+
+        # 本地请求遇到热切换时在此挂起等待（不阻塞对端转发），就绪后重新读取新模型参数
+        if srv.switcher.is_switching():
+            sw_res = srv.switcher.wait_if_switching(
+                timeout_s=min(60.0, srv.queue.queue_timeout_s),
+                client_sock=getattr(self, "connection", None),
+            )
+            if sw_res == "disconnected":
+                return
+            if sw_res == "error":
+                self._send_error_json(503, f"模型热切换失败: {srv.switcher.error_message()}")
+                return
+            if sw_res == "timeout":
+                sw_snap = srv.switcher.snapshot()
+                raw_503 = json.dumps({
+                    "error": {
+                        "message": f"模型热切换中（{sw_snap.get('target_profile_name') or ''}），等待就绪超时，请稍后重试",
+                        "type": "gateway_error",
+                        "code": 503,
+                    }
+                }, ensure_ascii=False).encode("utf-8")
+                self.send_response(503)
+                self._send_cors()
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Retry-After", "10")
+                self.send_header("Content-Length", str(len(raw_503)))
+                self.end_headers()
+                self.wfile.write(raw_503)
+                return
+            slot_ctx = srv.queue.get_current_slot_ctx(force=True)
+            local_redline, _ = cm.calc_context_guard_thresholds(slot_ctx, srv.pruning_cfg, is_responses=(proto == "responses"))
 
         # 协议翻译开关（默认 0.1.94 原生三协议直通）
         translated_from = None
@@ -6330,25 +7136,27 @@ class GatewayHandler(BaseHTTPRequestHandler):
 def main():
     node_cfg, profile, profiles_doc = cm.load_node_config(BASE_DIR)
     active_pid = str(os.environ.get("STRATA_ACTIVE_PROFILE") or "").strip().lower()
+    if not active_pid:
+        ab_path = os.path.join(RUNTIME_DIR, "active_backend.json")
+        if os.path.isfile(ab_path):
+            try:
+                with open(ab_path, "r", encoding="utf-8-sig") as f:
+                    active_pid = str(json.load(f).get("profile_id") or "").strip().lower()
+            except Exception:
+                pass
+    resolved_pid, resolved_pname = "", ""
     if active_pid:
-        raw_profs = node_cfg.get("engine_profiles") or node_cfg.get("models") or []
-        for idx, p_item in enumerate(raw_profs):
-            if not isinstance(p_item, dict):
-                continue
-            cand_id = str(p_item.get("id") or p_item.get("name") or f"profile-{idx + 1}").strip().lower()
+        raw_profs = launcher.get_engine_profiles(node_cfg)
+        for p_item in raw_profs:
+            cand_id = str(p_item.get("id") or p_item.get("name") or "").strip().lower()
             if cand_id == active_pid:
-                mdl = dict(node_cfg.get("model") or {})
-                if isinstance(p_item.get("model"), dict):
-                    mdl = cm.deep_merge(mdl, p_item["model"])
-                for k in ("id", "name", "local_model_id", "arch", "backend", "max_context", "aliases"):
-                    if k in p_item:
-                        mdl[k] = p_item[k]
-                node_cfg["model"] = mdl
-                if isinstance(p_item.get("engine"), dict):
-                    node_cfg["engine"] = cm.deep_merge(node_cfg.get("engine") or {}, p_item["engine"])
+                node_cfg = launcher.apply_engine_profile(node_cfg, p_item)
+                mdl = node_cfg.get("model") or {}
                 fam_id, profile = cm.match_model_profile(mdl.get("name") or mdl.get("id") or "", profiles_doc)
                 node_cfg.setdefault("_meta", {})["model_family"] = fam_id
                 node_cfg["_meta"]["capability_tags"] = list(profile.get("capability_tags") or [])
+                resolved_pid = str(p_item.get("id") or "")
+                resolved_pname = str(p_item.get("name") or p_item.get("local_model_id") or resolved_pid)
                 break
     net = node_cfg.get("network") or {}
     ap = argparse.ArgumentParser(description="Strata 统一核心网关")
@@ -6361,7 +7169,16 @@ def main():
     node_cfg["network"]["listen_port"] = args.listen
     node_cfg["network"]["backend_port"] = args.target
 
-    srv = StrataGatewayServer((args.host, 0 if args.selftest else args.listen), GatewayHandler, node_cfg, profile, profiles_doc, base_dir=BASE_DIR)
+    srv = StrataGatewayServer(
+        (args.host, 0 if args.selftest else args.listen),
+        GatewayHandler,
+        node_cfg,
+        profile,
+        profiles_doc,
+        base_dir=BASE_DIR,
+        active_profile_id=resolved_pid,
+        active_profile_name=resolved_pname,
+    )
     if args.selftest:
         port = srv.server_address[1]
         t = threading.Thread(target=srv.serve_forever, daemon=True)
@@ -6387,7 +7204,7 @@ def main():
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
-        pass
+        srv.switcher.stop_owned_engine()
     finally:
         srv.mesh.stop()
         srv.gpu.stop()

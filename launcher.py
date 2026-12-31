@@ -907,14 +907,16 @@ def build_engine_config(node_cfg, ctx_override=0):
     return out_path, ctx
 
 
-def write_active_backend(model_name, max_context):
-    path = os.path.join(RUNTIME_DIR, "active_backend.json")
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump({
-            "model_name": model_name,
-            "max_context": int(max_context),
-            "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-        }, f, ensure_ascii=False, indent=2)
+def write_active_backend(model_name, max_context, profile_id="", runtime_dir=None):
+    path = os.path.join(runtime_dir or RUNTIME_DIR, "active_backend.json")
+    payload = {
+        "model_name": model_name,
+        "max_context": int(max_context),
+        "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    if profile_id:
+        payload["profile_id"] = str(profile_id)
+    _atomic_write_json(path, payload)
 
 
 class EngineLogForwarder:
@@ -984,16 +986,30 @@ class StrataTrayManager:
         self._stop_event = threading.Event()
         self._restart_lock = threading.Lock()
         self._update_lock = threading.Lock()
+        self._switch_lock = threading.Lock()
         self._restarting = False
         self._updating = False
+        self._switching = False
+        self.engine_state = "stopped"  # running | switching | error | stopped
+        self.switch_state = "idle"     # idle | switching | error
+        self.switch_target = ""
+        self.switch_message = ""
+        self.switch_error = ""
+        self._last_switch_seq = None
+        self.profiles = self._load_local_profiles_fallback()
+        self.active_profile_id = str(node_cfg.get("_active_profile_id") or "")
+        self.active_profile_name = str(node_cfg.get("_active_profile") or self.model_name)
+        self._last_profiles_sig = None
         self._last_icon_sig = None
         self.icon = None
         self.available = False
 
     def _icon_badge_kind(self):
+        if self._switching or self.engine_state == "switching":
+            return "updating"
         if self._updating or self.update_state in ("running", "restarting"):
             return "updating"
-        if self.update_state == "error":
+        if self.switch_state == "error" or self.update_state == "error":
             return "error"
         if self.sync_state in ("drift", "dirty"):
             return "pending"
@@ -1253,10 +1269,186 @@ class StrataTrayManager:
         t.start()
         return t
 
+    def _load_local_profiles_fallback(self):
+        """网关离线或旧版本时的本地配置回退读取（动态读盘，不写死模型名）。"""
+        try:
+            cfg, _prof, _doc = cm.load_node_config(BASE_DIR)
+        except Exception:
+            cfg = self.node_cfg or {}
+        raw_profs = get_engine_profiles(cfg)
+        active_id = str(self.node_cfg.get("_active_profile_id") or "").strip().lower()
+        out = []
+        if raw_profs:
+            for p in raw_profs:
+                pid = str(p.get("id") or "")
+                pname = str(p.get("name") or p.get("local_model_id") or pid)
+                ctx_v = int(p.get("max_context") or (p.get("model") or {}).get("max_context") or (cfg.get("model") or {}).get("max_context") or 0)
+                out.append({
+                    "id": pid,
+                    "name": pname,
+                    "local_model_id": str(p.get("local_model_id") or pname),
+                    "max_context": ctx_v,
+                    "summary": _extract_profile_summary(p, cfg),
+                    "active": bool(active_id and pid.lower() == active_id),
+                })
+            return out
+        mdl = cfg.get("model") or {}
+        if mdl:
+            out.append({
+                "id": str(mdl.get("id") or mdl.get("local_model_id") or "default"),
+                "name": str(mdl.get("name") or mdl.get("local_model_id") or "default"),
+                "local_model_id": str(mdl.get("local_model_id") or mdl.get("name") or "default"),
+                "max_context": int(mdl.get("max_context") or 0),
+                "summary": "",
+                "active": True,
+            })
+        return out
+
+    def _fetch_model_profiles(self, timeout=0.7):
+        return probe_json(f"http://127.0.0.1:{self.gw_port}/api/models/profiles", timeout=timeout)
+
+    def _post_switch_api(self, path, payload, timeout=8.0):
+        data = json.dumps(payload or {}).encode("utf-8")
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.gw_port}{path}",
+            data=data,
+            headers={
+                "Content-Type": "application/json",
+                "X-Strata-Switch-Confirm": "1",
+            },
+            method="POST",
+        )
+        try:
+            with _LOCAL_OPENER.open(req, timeout=timeout) as r:
+                return r.status, json.loads(r.read().decode("utf-8", errors="replace"))
+        except urllib.error.HTTPError as e:
+            raw = e.read().decode("utf-8", errors="replace") if e.fp else ""
+            try:
+                return e.code, json.loads(raw)
+            except Exception:
+                return e.code, {"error": {"message": raw or str(e)}}
+
+    def _confirm_model_switch(self, profile_name):
+        if sys.platform == "win32" and hasattr(ctypes, "windll"):
+            msg = (
+                f"确认将本地模型切换为 {profile_name} 吗？\n"
+                f"切换期间 :{self.eng_port} 引擎将重启约 20~30 秒，:{self.gw_port} 网关保持在线。"
+            )
+            # MB_YESNO(0x04) | MB_ICONQUESTION(0x20) | MB_TOPMOST(0x40000); IDYES == 6
+            return ctypes.windll.user32.MessageBoxW(0, msg, "Strata 模型热切换确认", 0x40024) == 6
+        return False
+
+    def _switch_model_worker(self, profile_id, profile_name, skip_confirm=False):
+        if not skip_confirm and not self._confirm_model_switch(profile_name):
+            return
+        if not self._gw_online:
+            self._notify(f"网关 :{self.gw_port} 未在线，无法热切换模型。")
+            return
+        if not self._switch_lock.acquire(blocking=False):
+            self._notify("正在切换模型，请勿重复操作。")
+            return
+        self._switching = True
+        self.engine_state = "switching"
+        self.switch_state = "switching"
+        self.switch_target = profile_name
+        self.switch_message = f"正在切换为 {profile_name}..."
+        self.switch_error = ""
+        self.status_text = f"正在切换模型 → {profile_name}..."
+        self._refresh_menu()
+        try:
+            code, d = self._post_switch_api("/api/models/switch", {"profile": profile_id})
+            if code != 200:
+                msg = (d.get("error") or {}).get("message") or f"HTTP {code}"
+                self.switch_state = "error"
+                self.engine_state = "error"
+                self.switch_error = msg
+                self.switch_message = msg
+                self._notify(f"无法切换模型：{msg}")
+                return
+            if d.get("already_active"):
+                self.engine_state = "running"
+                self.switch_state = "idle"
+                self._notify(f"当前已是模型 {profile_name}。")
+                return
+            init_st = d.get("status") if isinstance(d.get("status"), dict) else {}
+            if init_st.get("switch_seq") is not None:
+                self._last_switch_seq = int(init_st["switch_seq"])
+
+            deadline = time.monotonic() + 240.0
+            while not self._stop_event.is_set() and time.monotonic() < deadline:
+                ok_p, p = self._fetch_model_profiles(timeout=1.5)
+                if not ok_p or not isinstance(p, dict):
+                    self._stop_event.wait(1.0)
+                    continue
+                sw_st = str(p.get("switch_state") or "idle")
+                eng_st = str(p.get("engine_state") or "")
+                self.profiles = list(p.get("profiles") or self.profiles)
+                if sw_st == "switching" or eng_st == "switching":
+                    self.engine_state = "switching"
+                    self.switch_state = "switching"
+                    self.switch_message = str(p.get("message") or f"正在切换为 {profile_name}...")
+                    self.status_text = f"切换中: {self.switch_message[:32]}"
+                    self._refresh_menu()
+                    self._stop_event.wait(1.0)
+                    continue
+                if p.get("switch_seq") is not None:
+                    self._last_switch_seq = int(p["switch_seq"])
+                if sw_st == "error":
+                    err_msg = str(p.get("error") or p.get("message") or "切换失败")
+                    self.switch_state = "error"
+                    self.engine_state = "error"
+                    self.switch_error = err_msg
+                    self.switch_message = str(p.get("message") or "切换失败")
+                    self._notify(f"模型切换失败：{err_msg[:140]}")
+                    return
+                act_name = str(p.get("active_profile_name") or p.get("active_model_name") or profile_name)
+                self.active_profile_id = str(p.get("active_profile_id") or profile_id)
+                self.active_profile_name = act_name
+                self.node_cfg["_active_profile_id"] = self.active_profile_id
+                self.node_cfg["_active_profile"] = act_name
+                self.engine_state = "running"
+                self.switch_state = "idle"
+                self.switch_error = ""
+                self.switch_message = ""
+                self.status_text = f"运行中 [{act_name}]"
+                self._notify(f"已切换为 {act_name}（:{self.gw_port} 网关全程在线）。")
+                return
+
+            if not self._stop_event.is_set():
+                self.switch_state = "error"
+                self.engine_state = "error"
+                self.switch_error = "等待模型切换就绪超时"
+                self.switch_message = self.switch_error
+                self._notify(f"模型切换超时：{profile_name}，请查看网关或引擎日志。")
+        except Exception as e:
+            self.switch_state = "error"
+            self.engine_state = "error"
+            self.switch_error = str(e)
+            self.switch_message = str(e)
+            self._notify(f"模型切换异常：{e}")
+        finally:
+            self._switching = False
+            self._probe_status(check_update=False)
+            self._refresh_menu()
+            self._switch_lock.release()
+
+    def switch_model_async(self, profile_id, profile_name, skip_confirm=False):
+        """后台线程弹出二次确认并触发不停网关热切，绝不阻塞托盘 UI 线程。"""
+        t = threading.Thread(
+            target=self._switch_model_worker,
+            args=(profile_id, profile_name, skip_confirm),
+            daemon=True,
+            name="tray-switch-model",
+        )
+        t.start()
+        return t
+
     def _version_badge_emoji(self):
+        if self._switching or self.engine_state == "switching":
+            return "⏳"
         if self._updating or self.update_state in ("running", "restarting"):
             return "⏳"
-        if self.update_state == "error":
+        if self.switch_state == "error" or self.update_state == "error":
             return "🟠"
         if self.sync_state in ("drift", "dirty"):
             return "⚠️"
@@ -1266,7 +1458,9 @@ class StrataTrayManager:
 
     def _build_tooltip(self):
         ver = f"{self.git_commit}{'*' if self.git_dirty else ''}"
-        if self._updating or self.update_state in ("running", "restarting"):
+        if self._switching or self.engine_state == "switching":
+            head = f"Strata ({self.gw_port}) {ver} · 切换中→{self.switch_target or '...'}"
+        elif self._updating or self.update_state in ("running", "restarting"):
             head = f"Strata ({self.gw_port}) {ver} · 更新中 {self.update_progress}%"
         else:
             sync_short = self.sync_label or "检测中"
@@ -1320,11 +1514,15 @@ class StrataTrayManager:
         sha_txt = f" ({self.core_sha256})" if self.core_sha256 and self.core_sha256 != "-" else ""
         sync_tail = f" · {self.sync_label}" if self.sync_label else ""
         toggle_label = "🪟 隐藏控制台窗口" if self.console_visible else "🪟 显示控制台窗口"
-        profile_tag = str(self.node_cfg.get("_active_profile") or self.model_name)
+        profile_tag = str(self.active_profile_name or self.node_cfg.get("_active_profile") or self.model_name)
         items = [
             MenuItem(f"{badge} 状态: {self.status_text}", None, enabled=False),
             MenuItem(f"{ver_icon} 版本: {ver_txt}{sha_txt}{sync_tail}", None, enabled=False),
         ]
+        if self._switching or self.engine_state == "switching":
+            items.append(MenuItem(f"⏳ 切换中: {self.switch_target or '-'}", None, enabled=False))
+        elif self.switch_state == "error" and self.switch_message:
+            items.append(MenuItem(f"⚠️ 上次切换: {self.switch_message[:38]}", None, enabled=False))
         if self._updating or self.update_state in ("running", "restarting"):
             items.append(MenuItem(f"⏳ 进度: {self.update_progress}% {self.update_message[:30]}", None, enabled=False))
         elif self.update_state == "error" and self.update_message:
@@ -1351,10 +1549,43 @@ class StrataTrayManager:
             upd_label = "🔄 一键更新网关 (检查更新)"
             upd_enabled = self._gw_online
 
+        if self._switching or self.engine_state == "switching":
+            switch_item = MenuItem(f"⏳ 切换模型中 ({self.switch_target or '...'})...", None, enabled=False)
+        else:
+            prof_list = self.profiles or self._load_local_profiles_fallback()
+            sub_items = []
+            for p in prof_list:
+                if not isinstance(p, dict):
+                    continue
+                pid = str(p.get("id") or "")
+                pname = str(p.get("name") or p.get("local_model_id") or pid)
+                if not pid:
+                    continue
+                is_act = bool(p.get("active")) or (bool(self.active_profile_id) and pid.lower() == self.active_profile_id.lower())
+                ctx_v = int(p.get("max_context") or 0)
+                ctx_tag = f" ({ctx_v // 1024}K)" if ctx_v > 0 else ""
+                item_label = f"{pname}{ctx_tag}"
+
+                def _on_pick(_i, _it, _pid=pid, _pname=pname, _act=is_act):
+                    if _act:
+                        return
+                    self.switch_model_async(_pid, _pname)
+
+                sub_items.append(MenuItem(
+                    item_label,
+                    _on_pick,
+                    checked=(lambda _it, _act=is_act: _act),
+                    enabled=self._gw_online,
+                ))
+            if not sub_items:
+                sub_items.append(MenuItem("（未配置多模型档案）", None, enabled=False))
+            switch_item = MenuItem("🔁 切换模型", Menu(*sub_items))
+
         items.extend([
             Menu.SEPARATOR,
             MenuItem(f"🌐 打开网关监控大屏 ({self.gw_port})", open_dashboard, default=True),
             MenuItem(f"💬 打开推理引擎对话界面 ({self.eng_port})", open_webui),
+            switch_item,
             Menu.SEPARATOR,
             MenuItem(upd_label, update_gw, enabled=upd_enabled),
             MenuItem(f"📊 查看网关日志 ({self.gw_port})", open_gw_log),
@@ -1471,6 +1702,57 @@ class StrataTrayManager:
                 else:
                     new_upd_state, new_upd_prog, new_upd_msg = "idle", 0, ""
 
+        new_eng_state = "running" if new_state == "running" else ("stopped" if new_state == "stopped" else self.engine_state)
+        new_sw_state, new_sw_target, new_sw_msg, new_sw_err = self.switch_state, self.switch_target, self.switch_message, self.switch_error
+        new_profiles = self.profiles
+        new_act_pid, new_act_pname = self.active_profile_id, self.active_profile_name
+        notify_ext = None
+        if ok_gw and not self._switching:
+            ok_mp, mp = self._fetch_model_profiles(timeout=0.6)
+            if ok_mp and isinstance(mp, dict):
+                if isinstance(mp.get("profiles"), list):
+                    new_profiles = mp["profiles"]
+                new_act_pid = str(mp.get("active_profile_id") or new_act_pid)
+                new_act_pname = str(mp.get("active_profile_name") or mp.get("active_model_name") or new_act_pname)
+                mp_eng_st = str(mp.get("engine_state") or "")
+                mp_sw_st = str(mp.get("switch_state") or "idle")
+                mp_seq = mp.get("switch_seq")
+                prev_seq = self._last_switch_seq
+                if mp_sw_st == "switching" or mp_eng_st == "switching":
+                    new_eng_state = "switching"
+                    new_sw_state = "switching"
+                    new_sw_target = str(mp.get("target_profile_name") or mp.get("target_profile_id") or "")
+                    new_sw_msg = str(mp.get("message") or "")
+                    new_sw_err = ""
+                    new_state = "gateway_only"
+                    new_status = f"正在切换模型 → {new_sw_target or '...'}"
+                elif mp_sw_st == "error":
+                    new_eng_state = "error"
+                    new_sw_state = "error"
+                    new_sw_target = str(mp.get("target_profile_name") or mp.get("target_profile_id") or "")
+                    new_sw_msg = str(mp.get("message") or "切换失败")
+                    new_sw_err = str(mp.get("error") or "")
+                    if prev_seq is not None and mp_seq is not None and int(mp_seq) != int(prev_seq):
+                        notify_ext = f"模型切换失败：{(new_sw_err or new_sw_msg)[:140]}"
+                else:
+                    new_eng_state = "running" if mp_eng_st == "running" else new_eng_state
+                    new_sw_state = "idle"
+                    new_sw_target = ""
+                    new_sw_msg = ""
+                    new_sw_err = ""
+                    if prev_seq is not None and mp_seq is not None and int(mp_seq) != int(prev_seq):
+                        notify_ext = f"模型已切换为 {new_act_pname or new_model}。"
+                if mp_seq is not None:
+                    self._last_switch_seq = int(mp_seq)
+        elif not ok_gw:
+            new_profiles = self._load_local_profiles_fallback()
+            new_eng_state = "stopped" if new_state == "stopped" else new_eng_state
+
+        new_prof_sig = tuple(
+            (str(p.get("id") or ""), str(p.get("name") or ""), int(p.get("max_context") or 0), bool(p.get("active")))
+            for p in (new_profiles or []) if isinstance(p, dict)
+        )
+
         changed = (
             new_state != self.state
             or new_status != self.status_text
@@ -1484,17 +1766,30 @@ class StrataTrayManager:
             or new_upd_state != self.update_state
             or new_upd_prog != self.update_progress
             or new_upd_msg != self.update_message
+            or new_eng_state != self.engine_state
+            or new_sw_state != self.switch_state
+            or new_sw_target != self.switch_target
+            or new_sw_msg != self.switch_message
+            or new_act_pid != self.active_profile_id
+            or new_act_pname != self.active_profile_name
+            or new_prof_sig != self._last_profiles_sig
         )
         self.state, self.status_text, self.model_name = new_state, new_status, new_model
         self._gw_online = ok_gw
         self.git_commit, self.core_sha256, self.git_dirty = new_commit, new_sha, new_dirty
         self.sync_state, self.sync_label = new_sync_state, new_sync_label
         self.update_state, self.update_progress, self.update_message = new_upd_state, new_upd_prog, new_upd_msg
+        self.engine_state, self.switch_state, self.switch_target = new_eng_state, new_sw_state, new_sw_target
+        self.switch_message, self.switch_error = new_sw_msg, new_sw_err
+        self.profiles, self._last_profiles_sig = new_profiles, new_prof_sig
+        self.active_profile_id, self.active_profile_name = new_act_pid, new_act_pname
+        if notify_ext:
+            self._notify(notify_ext)
         return changed
 
     def _monitor_loop(self):
         while not self._stop_event.is_set():
-            if not self._restarting and not self._updating and self._probe_status():
+            if not self._restarting and not self._updating and not self._switching and self._probe_status():
                 self._refresh_menu()
             self._stop_event.wait(2.5)
 
@@ -1610,7 +1905,7 @@ def _calc_engine_affinity_mask(reserve_cores=2, ncpu=None):
     return (1 << keep) - 1, keep, total
 
 
-def _apply_engine_process_limits(proc, low_priority=True, reserve_cores=2, theme_mode=None):
+def _apply_engine_process_limits(proc, low_priority=True, reserve_cores=2, theme_mode=None, log_fn=None):
     """在 Windows 下将引擎进程设为 BELOW_NORMAL 并绑核，子进程将继承优先级与亲和性。"""
     if os.name != "nt":
         return
@@ -1636,7 +1931,11 @@ def _apply_engine_process_limits(proc, low_priority=True, reserve_cores=2, theme
         else:
             parts.append(f"affinity_err={ctypes.get_last_error()}")
     if parts:
-        log_stage("调度", f"[launcher] {' '.join(parts)}", "info", theme_mode)
+        msg = f"[launcher] {' '.join(parts)}"
+        if callable(log_fn):
+            log_fn(msg)
+        else:
+            log_stage("调度", msg, "info", theme_mode)
 
 
 def start_backend(node_cfg, cfg_path=None, mock=False, ctx_override=0, theme_mode=None):
@@ -1657,14 +1956,21 @@ def start_backend(node_cfg, cfg_path=None, mock=False, ctx_override=0, theme_mod
     low_prio = bool(eng.get("low_priority", True))
     reserve_cores = int(eng.get("reserve_cores", 2))
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    if low_prio and os.name == "nt":
-        flags |= BELOW_NORMAL_PRIORITY_CLASS
+    if os.name == "nt":
+        flags |= getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        if low_prio:
+            flags |= BELOW_NORMAL_PRIORITY_CLASS
     proc = subprocess.Popen(
         spec["cmd"], cwd=spec["cwd"], env=spec["env"],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, encoding="utf-8", errors="replace", creationflags=flags,
     )
     _apply_engine_process_limits(proc, low_priority=low_prio, reserve_cores=reserve_cores, theme_mode=theme_mode)
+    try:
+        import stop_services
+        stop_services.write_engine_pid(proc.pid, port, runtime_dir=RUNTIME_DIR)
+    except Exception:
+        pass
     g_child_procs.append(proc)
     fwd = EngineLogForwarder(proc, prefix=f"{port}_{spec['mode']}_")
     g_log_forwarders.append(fwd)
@@ -1721,7 +2027,7 @@ def main():
             mdl = node_cfg.get("model") or {}
             eff_ctx = args.ctx or mdl.get("max_context", 131072)
             label = f"{mdl.get('name', 'mock')} (Mock)" if args.mock else (mdl.get("name") or mdl.get("local_model_id") or "local-model")
-            write_active_backend(label, eff_ctx)
+            write_active_backend(label, eff_ctx, profile_id=str(node_cfg.get("_active_profile_id") or ""))
             start_backend(node_cfg, mock=args.mock, ctx_override=args.ctx, theme_mode=theme_mode)
         sc_list = get_enabled_sidecars(node_cfg)
         if sc_list:

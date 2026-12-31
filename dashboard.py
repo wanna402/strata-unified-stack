@@ -1032,9 +1032,16 @@ async function refreshStats() {
     const rt = d.runtime || {};
 
     // 区 1: 顶栏 + 硬件与引擎合并条
-    document.getElementById('hdr-model').innerText = conc.model_name || '-';
+    const gwEngState = String(d.engine_state || '').toLowerCase();
+    const swInfo = (d.switch && typeof d.switch === 'object') ? d.switch : {};
+    const isSwitching = gwEngState === 'switching' || swInfo.switch_state === 'switching';
+    const isSwitchErr = !isSwitching && swInfo.switch_state === 'error';
+    const swTarget = swInfo.target_profile_name || swInfo.target_profile_id || '';
+    document.getElementById('hdr-model').innerText = isSwitching
+      ? `切换中 → ${swTarget || '...'}`
+      : (conc.model_name || '-');
     document.getElementById('hdr-family').innerText = d.model_family || '-';
-    document.getElementById('engine-dot').className = 'dot ' + (conc.backend_online ? 'dot-green' : 'dot-red');
+    document.getElementById('engine-dot').className = 'dot ' + (isSwitching ? 'dot-yellow' : (conc.backend_online ? 'dot-green' : 'dot-red'));
 
     if (gpu.available) {
       const usedG = (gpu.vram_used_mb / 1024).toFixed(1);
@@ -1053,11 +1060,21 @@ async function refreshStats() {
       document.getElementById('gpu-strip-meta').innerText = '未检测到 nvidia-smi';
       document.getElementById('gpu-strip-vram').innerText = 'N/A';
     }
-    const engState = conc.backend_online ? String(sm.state || 'READY').toUpperCase() : 'OFFLINE';
-    document.getElementById('hw-eng-dot').className = 'dot ' + (conc.backend_online ? (engState === 'IDLE' || engState === 'READY' ? 'dot-green' : 'dot-orange') : 'dot-red');
+    const engState = isSwitching
+      ? 'SWITCHING'
+      : (isSwitchErr ? 'ERROR' : (conc.backend_online ? String(sm.state || 'READY').toUpperCase() : 'OFFLINE'));
+    document.getElementById('hw-eng-dot').className = 'dot ' + (
+      isSwitching ? 'dot-yellow'
+      : (isSwitchErr ? 'dot-red'
+      : (conc.backend_online ? (engState === 'IDLE' || engState === 'READY' ? 'dot-green' : 'dot-orange') : 'dot-red'))
+    );
     document.getElementById('c-eng').innerText = engState;
-    document.getElementById('c-eng-ver').innerText = conc.backend_online ? `v${String(sm.engine_version || '-').replace(/^v/, '')}` : '离线';
-    document.getElementById('c-eng-uptime').innerText = conc.backend_online ? `运行 ${fmtUptime(sm.uptime_s)}` : '等待启动';
+    document.getElementById('c-eng-ver').innerText = conc.backend_online && !isSwitching ? `v${String(sm.engine_version || '-').replace(/^v/, '')}` : (isSwitching ? `${Number(swInfo.progress || 0)}%` : '离线');
+    const engUpEl = document.getElementById('c-eng-uptime');
+    engUpEl.innerText = isSwitching
+      ? `切换 → ${swTarget || '...'}`
+      : (isSwitchErr ? (swInfo.message || '切换异常').slice(0, 26) : (conc.backend_online ? `运行 ${fmtUptime(sm.uptime_s)}` : '等待启动'));
+    engUpEl.title = isSwitchErr ? (swInfo.error || swInfo.message || '') : '';
 
     // 账本聚合（供区 2 KV 命中率与区 4 账本使用）
     let tCalls = 0, tIn = 0, tOut = 0, tCac = 0, tCny = 0, tUsd = 0;
