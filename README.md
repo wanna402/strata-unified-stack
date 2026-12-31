@@ -12,6 +12,7 @@
 - `config/`：`node.example.json` / `node.patch.example.json` / `keys.example.json`（模板入库；`*.local.json` 与 `node.patch.json` 忽略）
 - `tools/check_config.py`：配置校验与 `--init-cluster` 专属集群标识码生成工具
 - `tools/sync_node.py`：从节点安全同步工具（洁净检查 → `git pull --ff-only` → `py_compile` → `check_config` → 指纹输出）
+- `tools/video_understand.py`：视频理解预处理管线（`ffmpeg` 抽帧 + `faster-whisper` 语音转写 → 本地网关视觉模型，支持 `--profile qwen4` / `--profile muse-glimmer`，`--dry-run` 可只做抽帧转写）
 - `runtime/`（忽略）：`billing_stats.json`、`speed_stats.json`、`active_backend.json`
 
 ## 3 步快速开始（防串网安全初始化）

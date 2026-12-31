@@ -22,9 +22,10 @@ __pycache__/
 /config/node.patch.json
 /configs/
 
-# 运行态账本与日志
+# 运行态账本、日志与引擎对话缓存
 /runtime/
 /logs/
+/conversation-spill/
 *.log
 
 # 旧版脚本（待切换新启动器后清理，当前暂留磁盘防影响在线旧托盘）
@@ -39,6 +40,7 @@ __pycache__/
 !/tools/check_config.py
 !/tools/sync_node.py
 !/tools/bump_version.py
+!/tools/video_understand.py
 /AB_*.md
 /MERGE_*.md
 /STRATA_*.md

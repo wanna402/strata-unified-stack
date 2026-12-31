@@ -12,3 +12,4 @@
 2026-12-30 v1.2.4 - fix(gateway): safe pythonw.exe windowless startup and silence client-abort in _send_json
 2026-12-30 v1.2.5 - fix(gateway,dashboard): support basalt v0.12.0 drafting metrics fallback (requests/last_timings), engine.spec/version and fix duplicate label
 2026-12-30 v1.2.6 - fix(gateway,dashboard): read basalt v0.12.0 slot ctx_used/prompt_tokens/generated/reused instead of n_prompt_tokens
+2026-12-31 v1.2.7 - feat(tools): add video understanding pipeline (ffmpeg frames + faster-whisper) and ignore engine conversation-spill cache
