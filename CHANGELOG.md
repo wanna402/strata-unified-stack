@@ -17,3 +17,4 @@
 2026-12-31 v1.3.1 - fix(launcher): use 2-arg pystray callback closure for model switch submenu
 2026-12-31 v1.3.2 - fix(stop,gateway,launcher): decode netstat as ASCII under PYTHONUTF8 and stop tray before shutdown
 2026-12-31 v1.3.3 - fix(launcher,gateway,stop): unify unbuffered engine log streaming with non-blocking EngineLogTailer across hot-switches (strata/basalt) and ignore /.mimosa/
+2026-12-31 v1.3.4 - fix(gateway): add sticky session effort guard (blocking adaptive & explicit effort jitter, X-Strata-Force-Effort override) and separate PrefixDiagnostics content divergence from effort_changed

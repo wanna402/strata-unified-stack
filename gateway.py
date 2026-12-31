@@ -2160,6 +2160,8 @@ _PASS_SESSION_HEADERS = (
     "x-claude-code-session-id", "x-session-id", "x-session-affinity",
     "x-grok-conv-id", "x-grok-session-id",
 )
+_FORCE_EFFORT_HEADERS = ("x-strata-force-effort", "x-force-effort", "x-effort-override")
+_TRUTHY_HEADER_VALUES = frozenset({"1", "true", "yes", "on", "force"})
 _INJECTED_PREFIXES = (
     "<system-reminder", "<hindsight", "<untrusted-memory", "<compacted-summary",
     "<available_skills>", "current runtime context", "time sampled",
@@ -2196,6 +2198,16 @@ def extract_client_session_id(headers):
         if v:
             return v[:200], h
     return "", ""
+
+
+def extract_force_effort(headers):
+    if not headers:
+        return False, ""
+    lower_map = {str(k).strip().lower(): str(v or "").strip().lower() for k, v in headers.items()}
+    for h in _FORCE_EFFORT_HEADERS:
+        if lower_map.get(h, "") in _TRUTHY_HEADER_VALUES:
+            return True, h
+    return False, ""
 
 
 def compute_conv_id(msgs=None, inp=None, instr=None, key_name=""):
@@ -2251,8 +2263,9 @@ class PrefixDiagnostics:
         tools_txt = json.dumps(body.get("tools") or "", ensure_ascii=False)
         sys_extra = str(body.get("system") or body.get("instructions") or "")
         parts = [json.dumps(m, ensure_ascii=False) for m in msgs]
+        content_txt = tools_txt + "\x00" + sys_extra + "\x00" + "\x00".join(parts)
         # 纳入实际生效的 reasoning_effort，防止 System Header 切换时指纹漏报
-        all_txt = f"eff={eff}\x00" + tools_txt + "\x00" + sys_extra + "\x00" + "\x00".join(parts)
+        all_txt = f"eff={eff}\x00" + content_txt
         h = hashlib.sha1(all_txt.encode("utf-8", "replace")).hexdigest()[:8]
         key = (sid, path)
         now = time.monotonic()
@@ -2260,20 +2273,21 @@ class PrefixDiagnostics:
         detail = f"all={h} eff={eff or '-'} n={len(msgs)}"
         with self._lock:
             prev = self._prev_fp.get(key)
-            self._prev_fp[key] = (all_txt, now, eff)
+            self._prev_fp[key] = (all_txt, now, eff, content_txt)
             if len(self._prev_fp) > self.keep:
                 for k, _ in sorted(self._prev_fp.items(), key=lambda kv: kv[1][1])[:-self.keep]:
                     self._prev_fp.pop(k, None)
         if prev is not None:
             old_txt = prev[0]
             old_eff = prev[2] if len(prev) >= 3 else ""
+            old_content = prev[3] if len(prev) >= 4 else old_txt
             if old_eff != eff:
                 diverged = True
                 detail += f" effort_changed:{old_eff or '-'}->{eff or '-'}"
-            lcp = self._common_prefix_len(old_txt, all_txt)
-            if lcp < len(old_txt) * 0.9:
+            lcp = self._common_prefix_len(old_content, content_txt)
+            if lcp < len(old_content) * 0.9:
                 diverged = True
-                detail += f" div@{lcp}/{len(old_txt)}"
+                detail += f" div@{lcp}/{len(old_content)}"
         return detail, diverged
 
     def check_cache_cliff(self, sid, prompt_tok, cached_tok, fp_info=""):
@@ -2343,15 +2357,32 @@ TASK_ALIAS = {
 
 
 class DifficultyEngine:
-    def __init__(self, profile, profiles_doc, sticky_enabled=None, sticky_ttl_s=86400, conv_max=256):
+    def __init__(self, profile, profiles_doc, sticky_enabled=None, sticky_ttl_s=86400, conv_max=256, lock_min_tokens=None, lock_min_msgs=None):
         self.profile = profile or {}
         self.profiles_doc = profiles_doc or {}
         self.virtual_profiles = self.profiles_doc.get("virtual_profiles") or {}
         self.sticky_enabled = (os.environ.get("STRATA_EFFORT_STICKY", "1") != "0") if sticky_enabled is None else bool(sticky_enabled)
         self.sticky_ttl_s = int(os.environ.get("STRATA_EFFORT_TTL", str(sticky_ttl_s)))
         self.conv_max = int(os.environ.get("STRATA_CONV_EFFORT_MAX", str(conv_max)))
+        self.lock_min_tokens = max(0, int(os.environ.get("STRATA_EFFORT_LOCK_MIN_TOKENS", "8192"))) if lock_min_tokens is None else max(0, int(lock_min_tokens))
+        self.lock_min_msgs = max(1, int(os.environ.get("STRATA_EFFORT_LOCK_MIN_MSGS", "4"))) if lock_min_msgs is None else max(1, int(lock_min_msgs))
         self._lock = threading.Lock()
         self._conv_effort = {}
+
+    @staticmethod
+    def _unpack_conv(entry):
+        if not entry:
+            return "", 0, 0.0, False
+        if len(entry) >= 4:
+            return str(entry[0]), int(entry[1] or 0), float(entry[2] or 0.0), bool(entry[3])
+        return str(entry[0]), int(entry[1] or 0), float(entry[2] or 0.0), False
+
+    def _prune_conv_locked(self, now):
+        for k in [k for k, v in self._conv_effort.items() if now - self._unpack_conv(v)[2] > self.sticky_ttl_s]:
+            self._conv_effort.pop(k, None)
+        if len(self._conv_effort) > self.conv_max:
+            for k, _ in sorted(self._conv_effort.items(), key=lambda kv: self._unpack_conv(kv[1])[2])[:len(self._conv_effort) - self.conv_max]:
+                self._conv_effort.pop(k, None)
 
     def _get_spec(self, label):
         specs = self.profile.get("auto_spec") or {}
@@ -2364,52 +2395,81 @@ class DifficultyEngine:
             float(row.get("presence_penalty", 0.3)),
         )
 
-    def _sticky(self, sid, effort, budget, lock_mode=False, msg_count=0, default_effort="high", initial_effort=""):
-        if lock_mode:
-            fixed_init = str(initial_effort or "").strip().lower()
-            anchor = bool(fixed_init) or (msg_count >= 4)
-            anchor_val = fixed_init or default_effort
-            if not self.sticky_enabled or not sid or sid == "-":
-                return (anchor_val, 0, True) if anchor else (effort, 0, False)
-            now = time.time()
-            with self._lock:
-                for k in [k for k, v in self._conv_effort.items() if now - v[2] > self.sticky_ttl_s]:
-                    self._conv_effort.pop(k, None)
-                if len(self._conv_effort) > self.conv_max:
-                    for k, _ in sorted(self._conv_effort.items(), key=lambda kv: kv[1][2])[:len(self._conv_effort) - self.conv_max]:
-                        self._conv_effort.pop(k, None)
-                prev = self._conv_effort.get(sid)
-                if prev:
-                    self._conv_effort[sid] = (prev[0], 0, now)
-                    return prev[0], 0, True
-                chosen = anchor_val if anchor else effort
-                self._conv_effort[sid] = (chosen, 0, now)
-                return chosen, 0, anchor
+    def _resolve_sticky(self, sid, effort, budget, lock_mode=False, msg_count=0, default_effort="high", initial_effort="", est_tokens=0, force_effort=False, allow_upgrade=True):
+        """会话级 Sticky Effort 判定。返回 (chosen_ef, chosen_bg, stuck, blocked, prev_ef)。"""
+        fixed_init = str(initial_effort or "").strip().lower()
+        cand_ef = str(effort or "").strip().lower()
+        cand_bg = 0 if lock_mode else int(budget or 0)
+        eff_tok = max(0, int(est_tokens or 0))
+        qualifies_lock = bool(fixed_init) or (msg_count >= self.lock_min_msgs) or (eff_tok >= self.lock_min_tokens)
+        anchor_val = fixed_init or default_effort
+
+        if force_effort:
+            if self.sticky_enabled and sid and sid != "-":
+                now = time.time()
+                with self._lock:
+                    self._prune_conv_locked(now)
+                    prev = self._conv_effort.get(sid)
+                    prev_ef, _pb, _pt, prev_locked = self._unpack_conv(prev)
+                    chosen = cand_ef or str(effort or "")
+                    self._conv_effort[sid] = (chosen, cand_bg, now, prev_locked or qualifies_lock)
+                    return chosen, cand_bg, False, False, prev_ef
+            return cand_ef or effort, cand_bg, False, False, ""
+
         if not self.sticky_enabled or not sid or sid == "-":
-            return effort, budget, False
+            if lock_mode and qualifies_lock and fixed_init:
+                return anchor_val, 0, True, False, ""
+            return (cand_ef or effort), cand_bg, False, False, ""
+
         now = time.time()
         with self._lock:
-            for k in [k for k, v in self._conv_effort.items() if now - v[2] > self.sticky_ttl_s]:
-                self._conv_effort.pop(k, None)
-            if len(self._conv_effort) > self.conv_max:
-                for k, _ in sorted(self._conv_effort.items(), key=lambda kv: kv[1][2])[:len(self._conv_effort) - self.conv_max]:
-                    self._conv_effort.pop(k, None)
+            self._prune_conv_locked(now)
             prev = self._conv_effort.get(sid)
-            if not prev:
-                self._conv_effort[sid] = (effort, budget, now)
-                return effort, budget, False
-            if _EFFORT_RANK.get(str(effort).lower(), 0) > _EFFORT_RANK.get(str(prev[0]).lower(), 0):
-                self._conv_effort[sid] = (effort, budget, now)
-                return effort, budget, False
-            # 只锁 effort 保 KV 前缀，允许单轮思考预算动态回落
-            self._conv_effort[sid] = (prev[0], budget, now)
-            return prev[0], budget, True
+            if prev is not None:
+                prev_ef, _pb, _pt, prev_locked = self._unpack_conv(prev)
+                prev_low = prev_ef.strip().lower()
+                if not cand_ef or cand_ef == prev_low:
+                    self._conv_effort[sid] = (prev_ef, cand_bg, now, prev_locked or qualifies_lock)
+                    return prev_ef, cand_bg, False, False, prev_ef
+                if prev_locked:
+                    # 达到锁定条件后双向锁死，阻止 high <-> low/none/xhigh 震荡破坏 KV 前缀
+                    self._conv_effort[sid] = (prev_ef, cand_bg, now, True)
+                    return prev_ef, cand_bg, True, True, prev_ef
+                prev_rank = _EFFORT_RANK.get(prev_low, 0)
+                cand_rank = _EFFORT_RANK.get(cand_ef, 0)
+                if allow_upgrade and cand_rank > prev_rank:
+                    self._conv_effort[sid] = (cand_ef, cand_bg, now, qualifies_lock)
+                    return cand_ef, cand_bg, False, False, prev_ef
+                # 未硬锁阶段同样严禁降档（或同级别名来回抖动）
+                self._conv_effort[sid] = (prev_ef, cand_bg, now, qualifies_lock)
+                return prev_ef, cand_bg, True, True, prev_ef
 
-    def _remember(self, sid, effort, budget):
+            if lock_mode:
+                chosen = anchor_val if (qualifies_lock and (fixed_init or not cand_ef)) else (cand_ef or default_effort)
+                self._conv_effort[sid] = (chosen, 0, now, qualifies_lock)
+                return chosen, 0, bool(qualifies_lock and fixed_init), False, ""
+
+            chosen = cand_ef or str(effort or "")
+            self._conv_effort[sid] = (chosen, cand_bg, now, qualifies_lock)
+            return chosen, cand_bg, False, False, ""
+
+    def _sticky(self, sid, effort, budget, lock_mode=False, msg_count=0, default_effort="high", initial_effort="", est_tokens=0, force_effort=False):
+        chosen, bg, stuck, _blocked, _prev = self._resolve_sticky(
+            sid, effort, budget,
+            lock_mode=lock_mode, msg_count=msg_count,
+            default_effort=default_effort, initial_effort=initial_effort,
+            est_tokens=est_tokens, force_effort=force_effort,
+        )
+        return chosen, bg, stuck
+
+    def _remember(self, sid, effort, budget, locked=None):
         if not sid or sid == "-":
             return
         with self._lock:
-            self._conv_effort[sid] = (str(effort), int(budget or 0), time.time())
+            prev = self._conv_effort.get(sid)
+            _pe, _pb, _pt, prev_locked = self._unpack_conv(prev)
+            keep_lock = prev_locked if locked is None else bool(locked)
+            self._conv_effort[sid] = (str(effort), int(budget or 0), time.time(), keep_lock)
 
     def classify(self, messages):
         if not isinstance(messages, list) or not messages:
@@ -2535,18 +2595,29 @@ class DifficultyEngine:
         ef, bg, *_ = self._get_spec(label)
         return label, ef, bg, score, "+".join(reasons) or "常规文本"
 
-    def apply(self, body, task_header="", requested_model="", key_name="", sid="-", proto=""):
+    def apply(self, body, task_header="", requested_model="", key_name="", sid="-", proto="", force_effort=False, est_tokens=None):
         if not isinstance(body, dict):
-            return "chat", {"sid": sid, "effort": None, "sticky": False, "client_tiny_cap": False}
+            return "chat", {"sid": sid, "effort": None, "sticky": False, "client_tiny_cap": False, "effort_blocked": False, "effort_forced": bool(force_effort)}
         raw_msgs = body.get("messages") or []
         is_responses_input = (not raw_msgs) and bool(body.get("input"))
         eff_proto = str(proto or ("responses" if is_responses_input else "chat")).strip().lower()
         msgs = _responses_input_to_messages(body.get("input")) if is_responses_input else raw_msgs
+        eff_sid = sid if (sid and sid != "-") else "-"
+        if eff_sid == "-":
+            conv_anchor = compute_conv_id(msgs, body.get("input"), body.get("instructions"), key_name=key_name)
+            if conv_anchor and conv_anchor != "-":
+                eff_sid = f"gw-{conv_anchor}"
+        if est_tokens is not None:
+            eff_est_tok = max(0, int(est_tokens))
+        else:
+            eff_est_tok = sum(len(_extract_text(m.get("content"))) for m in msgs if isinstance(m, dict)) // 3
         req_low = str(requested_model or "").strip().lower()
         meta = {
-            "sid": sid, "sticky": False, "effort": None, "effort_field": "", "score": None, "reason": "",
+            "sid": eff_sid, "sticky": False, "effort": None, "effort_field": "", "score": None, "reason": "",
             "output_budget": None, "client_tiny_cap": False, "virtual_profile": None,
             "no_thinking_budget": False, "budget_stripped": False,
+            "effort_blocked": False, "effort_blocked_from": "", "effort_blocked_to": "",
+            "effort_forced": bool(force_effort),
         }
 
         # 虚拟档位预设（叠加模型画像的 virtual_overrides）
@@ -2600,17 +2671,18 @@ class DifficultyEngine:
         resp_effort = resp_reasoning.get("effort") if (resp_reasoning is not None and resp_reasoning.get("effort") is not None and str(resp_reasoning.get("effort")).strip() != "") else None
         resp_effort_off = (resp_effort is not None and str(resp_effort).strip().lower() in ("none", "off"))
         chat_effort = body.get("reasoning_effort") if (body.get("reasoning_effort") is not None and str(body.get("reasoning_effort")).strip() != "") else None
-        has_explicit_effort = (chat_effort is not None) or (resp_effort is not None) or (anth_effort is not None)
-        thinking_disabled = (
+        chat_effort_off = (chat_effort is not None and str(chat_effort).strip().lower() in ("none", "off"))
+        base_thinking_disabled = (
             inline_mode == "nothink"
             or ctk.get("enable_thinking") is False
             or body.get("enable_thinking") is False
             or (anth_th is not None and anth_th.get("type") == "disabled")
-            or resp_effort_off
-            or anth_effort_off
             or (vp_cfg is not None and vp_cfg.get("enable_thinking") is False)
         )
+        effort_off_flag = chat_effort_off or resp_effort_off or anth_effort_off
+        thinking_disabled = base_thinking_disabled or effort_off_flag
         if forced_thinking:
+            base_thinking_disabled = False
             thinking_disabled = False
             if ctk.get("enable_thinking") is False:
                 ctk.pop("enable_thinking", None)
@@ -2629,6 +2701,7 @@ class DifficultyEngine:
             ctk["enable_thinking"] = True
             body["enable_thinking"] = True
             body["chat_template_kwargs"] = ctk
+            base_thinking_disabled = False
             thinking_disabled = False
 
         # 采纳社区修复：画像配置 preserve_thinking: true 且未显式剥离时强制保留历史思考；强制思考画像无条件保留
@@ -2671,21 +2744,6 @@ class DifficultyEngine:
             dyn_label, dyn_ef, dyn_bg, dyn_sc, dyn_why = self.classify(msgs)
             meta["score"] = dyn_sc
             meta["reason"] = dyn_why
-            if not has_explicit_effort and not thinking_disabled:
-                prev_known = False
-                if lock_effort and self.sticky_enabled and sid and sid != "-":
-                    with self._lock:
-                        prev_known = sid in self._conv_effort
-                dyn_ef, dyn_bg, stuck = self._sticky(
-                    sid, dyn_ef, dyn_bg,
-                    lock_mode=lock_effort,
-                    msg_count=len(msgs),
-                    default_effort=default_effort,
-                    initial_effort=lock_initial_effort,
-                )
-                meta["sticky"] = stuck
-                if lock_effort and stuck and not prev_known and (lock_initial_effort or len(msgs) >= 4):
-                    meta["reason"] = f"多轮缓存锚定({dyn_ef})"
             dyn_ef = cm.normalize_effort_for_profile(dyn_ef, self.profile) or (default_effort if forced_thinking else dyn_ef)
             _ef0, _bg0, tp, top_p, pp = self._get_spec(dyn_label)
             task = f"auto:{dyn_label}"
@@ -2701,6 +2759,96 @@ class DifficultyEngine:
                 "max_tokens": default_mt,
             }
 
+        # 统一会话级 Sticky Effort 护栏：同时覆盖自适应路由与客户端隐式/交替传入的 effort 字段（含 none/off）
+        if vp_cfg is None and not base_thinking_disabled:
+            inline_override = (inline_mode is not None)
+            if eff_proto == "anthropic" and anth_effort is not None:
+                raw_cand, explicit_src = anth_effort, True
+            elif eff_proto == "responses" and resp_effort is not None:
+                raw_cand, explicit_src = resp_effort, True
+            elif chat_effort is not None:
+                raw_cand, explicit_src = chat_effort, True
+            elif resp_effort is not None:
+                raw_cand, explicit_src = resp_effort, True
+            else:
+                raw_cand, explicit_src = fields.get("reasoning_effort"), False
+
+            if thinking_disabled:
+                cand_norm = str(raw_cand or "off").strip().lower()
+            else:
+                cand_norm = cm.normalize_effort_for_profile(raw_cand, self.profile) or (default_effort if forced_thinking else str(raw_cand or "").strip().lower())
+            cand_bg = 0 if (thinking_disabled or no_thinking_budget) else int(body.get("reasoning_budget_tokens") or fields.get("reasoning_budget_tokens") or 0)
+
+            if force_effort or inline_override:
+                resolved_ef, resolved_bg, _stuck, _blocked, prev_ef = self._resolve_sticky(
+                    eff_sid, cand_norm, cand_bg,
+                    lock_mode=lock_effort, msg_count=len(msgs),
+                    default_effort=default_effort,
+                    initial_effort="",
+                    est_tokens=eff_est_tok, force_effort=True,
+                )
+                if force_effort and prev_ef != resolved_ef:
+                    meta["reason"] = f"{meta['reason']}|强制切换({prev_ef or '-'}->{resolved_ef})".strip("|")
+                    LOG.write_line(
+                        "gateway",
+                        f"[CACHE] 显式强制切换 effort sid={eff_sid}: {prev_ef or '-'} -> {resolved_ef} "
+                        f"(绕过 Sticky 保护)",
+                    )
+            else:
+                prev_known = False
+                if lock_effort and self.sticky_enabled and eff_sid and eff_sid != "-":
+                    with self._lock:
+                        prev_known = eff_sid in self._conv_effort
+                use_init = lock_initial_effort if not explicit_src else ""
+                auto_anchor_cand = "" if (lock_effort and not explicit_src and not prev_known and (bool(lock_initial_effort) or len(msgs) >= self.lock_min_msgs or eff_est_tok >= self.lock_min_tokens)) else cand_norm
+                resolved_ef, resolved_bg, stuck, blocked, prev_ef = self._resolve_sticky(
+                    eff_sid, auto_anchor_cand, cand_bg,
+                    lock_mode=lock_effort, msg_count=len(msgs),
+                    default_effort=default_effort,
+                    initial_effort=use_init,
+                    est_tokens=eff_est_tok, force_effort=False, allow_upgrade=True,
+                )
+                meta["sticky"] = stuck
+                if blocked:
+                    meta["effort_blocked"] = True
+                    meta["effort_blocked_from"] = cand_norm
+                    meta["effort_blocked_to"] = resolved_ef
+                    meta["reason"] = f"{meta['reason']}|拦截抖动({cand_norm}->{resolved_ef})".strip("|")
+                    if effort_off_flag and _EFFORT_RANK.get(str(resolved_ef).lower(), 0) > 0:
+                        thinking_disabled = False
+                    fields["reasoning_effort"] = resolved_ef
+                    fields["reasoning_budget_tokens"] = resolved_bg
+                    if chat_effort is not None:
+                        body["reasoning_effort"] = resolved_ef
+                        chat_effort = resolved_ef
+                        chat_effort_off = False
+                    if resp_effort is not None:
+                        r_out = dict(resp_reasoning) if isinstance(resp_reasoning, dict) else {}
+                        r_out["effort"] = resolved_ef
+                        body["reasoning"] = r_out
+                        resp_reasoning = r_out
+                        resp_effort = resolved_ef
+                        resp_effort_off = False
+                    if anth_effort is not None:
+                        oc_out = dict(anth_oc) if isinstance(anth_oc, dict) else {}
+                        oc_out["effort"] = resolved_ef
+                        body["output_config"] = oc_out
+                        anth_oc = oc_out
+                        anth_effort = resolved_ef
+                        anth_effort_off = False
+                    LOG.write_line(
+                        "gateway",
+                        f"[CACHE] 已拦截 effort 抖动 sid={eff_sid}: 保留 {resolved_ef} 以保护 KV 缓存 "
+                        f"(拦截 {cand_norm}->{resolved_ef}, lock={'session' if lock_effort else f'tok={eff_est_tok},n={len(msgs)}'})",
+                    )
+                else:
+                    if not explicit_src and not thinking_disabled:
+                        fields["reasoning_effort"] = resolved_ef
+                        fields["reasoning_budget_tokens"] = resolved_bg
+                    if lock_effort and not explicit_src and not prev_known and (bool(lock_initial_effort) or len(msgs) >= self.lock_min_msgs or eff_est_tok >= self.lock_min_tokens):
+                        meta["sticky"] = True
+                        meta["reason"] = f"多轮缓存锚定({resolved_ef})"
+
         # 按协议原生字段落位 effort，避免 /v1/messages 与 /v1/responses 静默丢弃顶层 reasoning_effort
         if eff_proto == "anthropic":
             if anth_effort is not None and not thinking_disabled:
@@ -2711,7 +2859,8 @@ class DifficultyEngine:
                 oc_out = dict(anth_oc) if anth_oc is not None else {}
                 oc_out["effort"] = eff_out
                 body["output_config"] = oc_out
-                self._remember(sid, eff_out, 0)
+                if vp_cfg is not None:
+                    self._remember(eff_sid, eff_out, 0)
                 meta["effort"] = eff_out
                 meta["effort_field"] = "output_config.effort"
             elif not thinking_disabled:
@@ -2738,11 +2887,13 @@ class DifficultyEngine:
                     r_out = dict(resp_reasoning) if resp_reasoning is not None else {}
                     r_out["effort"] = norm
                     body["reasoning"] = r_out
-                    self._remember(sid, norm, 0)
+                    if vp_cfg is not None:
+                        self._remember(eff_sid, norm, 0)
                     meta["effort"] = norm
                 else:
                     norm = norm or str(resp_effort)
-                    self._remember(sid, norm, body.get("reasoning_budget_tokens") or 0)
+                    if vp_cfg is not None:
+                        self._remember(eff_sid, norm, body.get("reasoning_budget_tokens") or 0)
                     meta["effort"] = str(resp_effort)
                 meta["effort_field"] = "reasoning.effort"
             elif not thinking_disabled:
@@ -2775,21 +2926,28 @@ class DifficultyEngine:
             if norm:
                 body["reasoning_effort"] = norm
             if forced_thinking and resp_effort is not None:
-                resp_reasoning["effort"] = cm.normalize_effort_for_profile(resp_effort, self.profile) or default_effort
-            self._remember(sid, body["reasoning_effort"], 0 if no_thinking_budget else (body.get("reasoning_budget_tokens") or 0))
+                r_out = dict(resp_reasoning) if isinstance(resp_reasoning, dict) else {}
+                r_out["effort"] = cm.normalize_effort_for_profile(resp_effort, self.profile) or default_effort
+                body["reasoning"] = r_out
+            if vp_cfg is not None:
+                self._remember(eff_sid, body["reasoning_effort"], 0 if no_thinking_budget else (body.get("reasoning_budget_tokens") or 0))
             meta["effort"] = body["reasoning_effort"]
             meta["effort_field"] = "reasoning_effort"
         elif resp_effort is not None and not thinking_disabled:
             norm = cm.normalize_effort_for_profile(resp_effort, self.profile)
             if forced_thinking:
                 norm = norm or default_effort
-                resp_reasoning["effort"] = norm
-                self._remember(sid, norm, 0)
+                r_out = dict(resp_reasoning) if isinstance(resp_reasoning, dict) else {}
+                r_out["effort"] = norm
+                body["reasoning"] = r_out
+                if vp_cfg is not None:
+                    self._remember(eff_sid, norm, 0)
                 meta["effort"] = norm
             else:
-                # 尊重并原样保留 Responses 客户端显式传入的 reasoning.effort
+                # 尊重并原样保留 Responses 客户端显式传入的 reasoning.effort（未被 Sticky 拦截时）
                 norm = norm or str(resp_effort)
-                self._remember(sid, norm, body.get("reasoning_budget_tokens") or 0)
+                if vp_cfg is not None:
+                    self._remember(eff_sid, norm, body.get("reasoning_budget_tokens") or 0)
                 meta["effort"] = str(resp_effort)
             meta["effort_field"] = "reasoning.effort"
         elif not thinking_disabled:
@@ -2803,7 +2961,13 @@ class DifficultyEngine:
             if not no_thinking_budget and body.get("reasoning_budget_tokens") is None and fields.get("reasoning_budget_tokens"):
                 body["reasoning_budget_tokens"] = int(fields["reasoning_budget_tokens"])
         else:
-            meta["effort"] = str(resp_effort) if resp_effort_off else "off"
+            if chat_effort_off and not forced_thinking:
+                norm_off = cm.normalize_effort_for_profile(chat_effort, self.profile) or "off"
+                body["reasoning_effort"] = norm_off
+                meta["effort"] = norm_off
+                meta["effort_field"] = "reasoning_effort"
+            else:
+                meta["effort"] = str(resp_effort) if resp_effort_off else "off"
 
         if no_thinking_budget:
             stripped_bg = False
@@ -6397,9 +6561,11 @@ class GatewayHandler(BaseHTTPRequestHandler):
         in_re_ef = body.get("reasoning_effort")
         in_bg = (body.get("thinking") or {}).get("budget_tokens") if isinstance(body.get("thinking"), dict) else body.get("reasoning_budget_tokens")
         in_samp = (body.get("temperature"), body.get("top_p"), body.get("top_k"), in_oc_ef or in_r_ef or in_re_ef, in_bg)
+        force_effort, force_effort_hdr = extract_force_effort(self.headers)
         task_label, adapt_meta = srv.difficulty.apply(
             body, task_header=self.headers.get("X-Task-Type", ""),
             requested_model=req_model, key_name=kname, sid=upstream_sid, proto=eff_proto,
+            force_effort=force_effort, est_tokens=est_tok,
         )
         # 本地游戏 / 外部租用通道默认强制低思考快速档（租用不可通过头信息提权思考开销）
         if channel == "rental" or (channel == "local-game" and not self.headers.get("X-Task-Type")):
@@ -6445,11 +6611,16 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     srv.runtime_stats["guard_saved_tokens"] += guard_saved
             decouple_thinking_output(body, slot_ctx, est_tok, adapt_meta, srv.pruning_cfg, prio=prio)
 
+        guard_tag = ""
+        if adapt_meta.get("effort_blocked"):
+            guard_tag += f" blocked={adapt_meta.get('effort_blocked_from')}->{adapt_meta.get('effort_blocked_to')}"
+        if adapt_meta.get("effort_forced"):
+            guard_tag += f" forced={force_effort_hdr or '1'}"
         LOG.write_line(
             "gateway",
             f"[REQ] proto={eff_proto} task={task_label} "
             f"effort={adapt_meta.get('effort')}({adapt_meta.get('effort_field') or '-'}) "
-            f"sticky={bool(adapt_meta.get('sticky'))} "
+            f"sticky={bool(adapt_meta.get('sticky'))}{guard_tag} "
             f"in=({in_samp[0]},{in_samp[1]},{in_samp[2]},ef={in_samp[3]},bg={in_samp[4]}) "
             f"out=({body.get('temperature')},{body.get('top_p')},{body.get('top_k')},{body.get('min_p')},mt={body.get('max_tokens')}) "
             f"strip_bg={bool(adapt_meta.get('budget_stripped'))}",
