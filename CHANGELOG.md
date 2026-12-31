@@ -16,3 +16,4 @@
 2026-12-31 v1.3.0 - feat(gateway,launcher,dashboard,stop): hot-switch local engine without restarting :8081 gateway, dynamic tray submenu with confirm dialog, and PID-tracked tree cleanup
 2026-12-31 v1.3.1 - fix(launcher): use 2-arg pystray callback closure for model switch submenu
 2026-12-31 v1.3.2 - fix(stop,gateway,launcher): decode netstat as ASCII under PYTHONUTF8 and stop tray before shutdown
+2026-12-31 v1.3.3 - fix(launcher,gateway,stop): unify unbuffered engine log streaming with non-blocking EngineLogTailer across hot-switches (strata/basalt) and ignore /.mimosa/

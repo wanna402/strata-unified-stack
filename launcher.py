@@ -47,7 +47,7 @@ _LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _RE_ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]|\x1b\]8;;.*?\x1b\\")
 
 g_child_procs = []
-g_log_forwarders = []
+g_engine_tailer = None
 
 
 def _ansi_supported():
@@ -746,6 +746,8 @@ def build_engine_command_and_config(node_cfg, ctx_override=0, mock=False, write_
         env = dict(os.environ)
         env["PYTHONPATH"] = control_dir
         env["PYTHONNOUSERSITE"] = "1"
+        env["PYTHONUNBUFFERED"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
         for k, v in (eng.get("env") or {}).items():
             env[str(k)] = str(v)
         return {
@@ -773,6 +775,8 @@ def build_engine_command_and_config(node_cfg, ctx_override=0, mock=False, write_
     cmd = _format_tokens(raw_cmd, fmt_map)
     cwd = _resolve_path(eng.get("cwd", "")) or BASE_DIR
     env = dict(os.environ)
+    env["PYTHONUNBUFFERED"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
     for k, v in (eng.get("env") or {}).items():
         env[str(k)] = str(v).format(**fmt_map) if "{" in str(v) else str(v)
     ready_paths = [str(p) for p in (eng.get("ready_paths") or ["/health", "/v1/models"]) if str(p).strip()]
@@ -919,44 +923,195 @@ def write_active_backend(model_name, max_context, profile_id="", runtime_dir=Non
     _atomic_write_json(path, payload)
 
 
-class EngineLogForwarder:
-    def __init__(self, proc, prefix="8083_strata_"):
-        self.proc = proc
-        self.prefix = prefix
+def _read_log_last_line(log_path, start_offset=0, max_bytes=65536):
+    if not log_path or not os.path.isfile(log_path):
+        return ""
+    try:
+        size = os.path.getsize(log_path)
+        pos = max(0, min(int(start_offset or 0), size))
+        if size - pos > max_bytes:
+            pos = size - max_bytes
+        with open(log_path, "rb") as f:
+            f.seek(pos)
+            data = f.read()
+        lines = [ln.strip() for ln in data.decode("utf-8", errors="replace").splitlines() if ln.strip()]
+        return lines[-1] if lines else ""
+    except OSError:
+        return ""
+
+
+class EngineLogTailer:
+    """非阻塞活跃引擎日志跟踪线程：按 runtime/engine.pid 切换文件，不持有旧进程管道或句柄。"""
+
+    def __init__(self, eng_port, logs_dir=LOGS_DIR, runtime_dir=RUNTIME_DIR, cfg_log="", poll_s=0.2, print_fn=None):
+        self.eng_port = int(eng_port or 8083)
+        self.logs_dir = logs_dir
+        self.runtime_dir = runtime_dir
+        self.cfg_log = str(cfg_log or "")
+        self.poll_s = max(0.05, float(poll_s))
+        self._print_fn = print_fn or (lambda line: print(line, flush=True))
+        self._stop = threading.Event()
         self._lock = threading.Lock()
-        self._buf = []
         self._pass = False
-        self._last = ""
-        self._t = threading.Thread(target=self._run, daemon=True)
-        self._t.start()
+        self._path = ""
+        self._norm_path = ""
+        self._pos = 0
+        self._pending = b""
+        self._last_pid_stat = None
+        self._last_pid_rec = None
+        self._t = None
+
+    def _norm(self, path):
+        return os.path.normcase(os.path.abspath(str(path))) if path else ""
+
+    def _find_fallback_log(self):
+        day = time.strftime("%Y%m%d")
+        cfg_abs = _resolve_path(self.cfg_log) if self.cfg_log else ""
+        candidates = [
+            cfg_abs,
+            os.path.join(self.logs_dir, f"{self.eng_port}_strata_{day}.log"),
+            os.path.join(self.logs_dir, f"{self.eng_port}_basalt_{day}.log"),
+            os.path.join(self.logs_dir, f"{self.eng_port}_engine_cpp.log"),
+        ]
+        for p in candidates:
+            if p and os.path.isfile(p):
+                return p
+        prefix = f"{self.eng_port}_"
+        if os.path.isdir(self.logs_dir):
+            matched = []
+            try:
+                for name in os.listdir(self.logs_dir):
+                    if name.startswith(prefix) and name.endswith(".log"):
+                        fp = os.path.join(self.logs_dir, name)
+                        if os.path.isfile(fp):
+                            matched.append(fp)
+            except OSError:
+                return ""
+            if matched:
+                return max(matched, key=os.path.getmtime)
+        return ""
+
+    def _read_pid_record(self):
+        pid_file = os.path.join(self.runtime_dir, "engine.pid")
+        try:
+            st = os.stat(pid_file)
+        except OSError:
+            return None
+        sig = (st.st_mtime_ns, st.st_size)
+        if sig == self._last_pid_stat:
+            return self._last_pid_rec
+        try:
+            with open(pid_file, "r", encoding="utf-8") as f:
+                rec = json.load(f)
+            if not isinstance(rec, dict):
+                return None
+            rec_port = int(rec.get("port") or 0)
+            if rec_port and rec_port != self.eng_port:
+                return None
+            self._last_pid_stat = sig
+            self._last_pid_rec = rec
+            return rec
+        except Exception:
+            return None
+
+    def _attach_locked(self, path, offset=None, jump_to_eof=False):
+        norm = self._norm(path)
+        if not path or not norm:
+            return
+        try:
+            size = os.path.getsize(path) if os.path.isfile(path) else 0
+        except OSError:
+            size = 0
+        self._path = path
+        self._norm_path = norm
+        self._pending = b""
+        if jump_to_eof:
+            self._pos = size
+        elif offset is not None:
+            self._pos = max(0, min(int(offset), size))
+        else:
+            # 未知偏移时仅回看尾部最多 64KB，避免切换瞬间刷屏数 MB 历史日志
+            self._pos = 0 if size <= 65536 else size - 65536
+
+    def enable_passthrough(self, jump_to_eof=True):
+        with self._lock:
+            rec = self._read_pid_record()
+            rec_log = str((rec or {}).get("log_path") or "").strip()
+            target = rec_log if (rec_log and os.path.isfile(rec_log)) else self._find_fallback_log()
+            if target:
+                self._attach_locked(target, jump_to_eof=jump_to_eof)
+            self._pass = True
+
+    def _poll_once(self):
+        emit_lines = []
+        with self._lock:
+            rec = self._read_pid_record()
+            rec_log = str((rec or {}).get("log_path") or "").strip()
+            rec_off = (rec or {}).get("log_offset")
+            if rec_log:
+                cand_norm = self._norm(rec_log)
+                if cand_norm != self._norm_path:
+                    self._attach_locked(rec_log, offset=rec_off, jump_to_eof=(not self._pass))
+            elif not self._path:
+                fb = self._find_fallback_log()
+                if fb:
+                    self._attach_locked(fb, jump_to_eof=True)
+
+            if not self._path or not os.path.isfile(self._path):
+                return
+            try:
+                size = os.path.getsize(self._path)
+            except OSError:
+                return
+            if size < self._pos:
+                self._pos = 0
+                self._pending = b""
+            if size == self._pos:
+                return
+            try:
+                with open(self._path, "rb") as f:
+                    f.seek(self._pos)
+                    chunk = f.read(262144)
+                    self._pos = f.tell()
+            except OSError:
+                return
+            if not chunk or not self._pass:
+                self._pending = b""
+                return
+            data = self._pending + chunk
+            parts = data.split(b"\n")
+            self._pending = parts.pop()
+            for raw in parts:
+                emit_lines.append(raw.rstrip(b"\r").decode("utf-8", errors="replace"))
+
+        for line in emit_lines:
+            if self._stop.is_set():
+                break
+            try:
+                self._print_fn(line)
+            except Exception:
+                pass
 
     def _run(self):
-        lp = os.path.join(LOGS_DIR, f"{self.prefix}{time.strftime('%Y%m%d')}.log")
-        try:
-            with open(lp, "a", encoding="utf-8", errors="replace") as lf:
-                for line in self.proc.stdout:
-                    s = line.rstrip("\r\n")
-                    lf.write(s + "\n")
-                    lf.flush()
-                    with self._lock:
-                        self._last = s
-                        if self._pass:
-                            print(s, flush=True)
-                        else:
-                            self._buf.append(s)
-                            if len(self._buf) > 200:
-                                self._buf = self._buf[-200:]
-        except Exception:
-            pass
+        while not self._stop.is_set():
+            try:
+                self._poll_once()
+            except Exception:
+                pass
+            self._stop.wait(self.poll_s)
 
-    def last_line(self):
-        with self._lock:
-            return self._last
+    def start(self):
+        if self._t is not None and self._t.is_alive():
+            return self
+        self._stop.clear()
+        self._t = threading.Thread(target=self._run, daemon=True, name="engine-log-tailer")
+        self._t.start()
+        return self
 
-    def enable_passthrough(self):
-        with self._lock:
-            self._pass = True
-            self._buf.clear()
+    def stop(self, timeout=0.5):
+        self._stop.set()
+        if self._t is not None and self._t.is_alive():
+            self._t.join(timeout=timeout)
 
 
 class StrataTrayManager:
@@ -1065,10 +1220,19 @@ class StrataTrayManager:
 
     def _find_latest_engine_log(self):
         day = time.strftime("%Y%m%d")
+        rec_log = ""
+        try:
+            import stop_services
+            rec = stop_services.read_engine_pid(RUNTIME_DIR)
+            rec_log = str((rec or {}).get("log_path") or "").strip()
+        except Exception:
+            pass
         cfg_log = _resolve_path(self.eng_log_cfg) if self.eng_log_cfg else ""
         return self._find_latest_log([
+            rec_log,
             cfg_log,
             os.path.join(LOGS_DIR, f"{self.eng_port}_strata_{day}.log"),
+            os.path.join(LOGS_DIR, f"{self.eng_port}_basalt_{day}.log"),
             os.path.join(LOGS_DIR, f"{self.eng_port}_engine_cpp.log"),
         ], fallback_prefix=f"{self.eng_port}_")
 
@@ -1499,6 +1663,8 @@ class StrataTrayManager:
 
         def stop_and_exit(_i, _it):
             self._stop_event.set()
+            if g_engine_tailer is not None:
+                g_engine_tailer.stop(timeout=0.5)
             try:
                 import stop_services
                 stop_services.stop_all()
@@ -1965,25 +2131,48 @@ def start_backend(node_cfg, cfg_path=None, mock=False, ctx_override=0, theme_mod
         flags |= getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         if low_prio:
             flags |= BELOW_NORMAL_PRIORITY_CLASS
-    proc = subprocess.Popen(
-        spec["cmd"], cwd=spec["cwd"], env=spec["env"],
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        text=True, encoding="utf-8", errors="replace", creationflags=flags,
-    )
-    _apply_engine_process_limits(proc, low_priority=low_prio, reserve_cores=reserve_cores, theme_mode=theme_mode)
+    import stop_services
+    os.makedirs(LOGS_DIR, exist_ok=True)
+    log_path = stop_services.engine_log_path(port, spec["mode"], logs_dir=LOGS_DIR)
+    mdl = node_cfg.get("model") or {}
+    prof_id = str(node_cfg.get("_active_profile_id") or "")
+    prof_label = str(node_cfg.get("_active_profile") or mdl.get("name") or mdl.get("local_model_id") or spec["mode"])
+    log_fh = open(log_path, "ab", buffering=0)
+    start_offset = 0
     try:
-        import stop_services
-        stop_services.write_engine_pid(proc.pid, port, runtime_dir=RUNTIME_DIR)
-    except Exception:
-        pass
+        start_offset = log_fh.tell()
+        marker = f"\n--- [start {time.strftime('%Y-%m-%d %H:%M:%S')}] mode={spec['mode']} profile={prof_label} ---\n"
+        log_fh.write(marker.encode("utf-8", errors="replace"))
+        log_fh.flush()
+        proc = subprocess.Popen(
+            spec["cmd"], cwd=spec["cwd"], env=spec["env"],
+            stdin=subprocess.DEVNULL, stdout=log_fh, stderr=subprocess.STDOUT,
+            creationflags=flags,
+        )
+        _apply_engine_process_limits(proc, low_priority=low_prio, reserve_cores=reserve_cores, theme_mode=theme_mode)
+        try:
+            stop_services.write_engine_pid(
+                proc.pid, port, runtime_dir=RUNTIME_DIR,
+                log_path=log_path, log_offset=start_offset,
+                profile_id=prof_id, profile_name=prof_label, mode=spec["mode"],
+            )
+        except Exception:
+            pass
+    finally:
+        # 立即关闭父进程持有的写句柄，避免锁文件或残留句柄影响后续热切与日志读取
+        try:
+            log_fh.close()
+        except Exception:
+            pass
+    g_child_procs[:] = [p for p in g_child_procs if p.poll() is None]
     g_child_procs.append(proc)
-    fwd = EngineLogForwarder(proc, prefix=f"{port}_{spec['mode']}_")
-    g_log_forwarders.append(fwd)
     state = _wait_backend_ready(port, ready_paths=spec["ready_paths"], timeout_s=spec["ready_timeout_s"], proc=proc)
     if state == "ready":
         log_stage("就绪", f"推理引擎 [{spec['mode']}] :{port} 已就绪 (PID={proc.pid})", "ok", theme_mode)
     elif state == "exited":
-        log_stage("错误", f"推理引擎 [{spec['mode']}] :{port} 退出 code={proc.returncode} ({fwd.last_line()})", "err", theme_mode)
+        stop_services.clear_engine_pid(expected_pid=proc.pid, runtime_dir=RUNTIME_DIR)
+        last_line = _read_log_last_line(log_path, start_offset)
+        log_stage("错误", f"推理引擎 [{spec['mode']}] :{port} 退出 code={proc.returncode} ({last_line})", "err", theme_mode)
     else:
         log_stage("引擎", f"[{spec['mode']}] :{port} 仍在装载模型，请稍后查看大屏或日志", "warn", theme_mode)
     return proc
@@ -2042,15 +2231,24 @@ def main():
         if args.open_browser:
             webbrowser.open(f"http://127.0.0.1:{int((node_cfg.get('network') or {}).get('listen_port', 8081))}/dashboard")
 
-    for fwd in g_log_forwarders:
-        fwd.enable_passthrough()
-
     render_ready_summary(node_cfg, tray_msg, theme_mode=theme_mode)
+    global g_engine_tailer
+    if not args.tray_only:
+        eng_cfg = node_cfg.get("engine") or {}
+        eng_port = int((node_cfg.get("network") or {}).get("backend_port", 8083))
+        g_engine_tailer = EngineLogTailer(
+            eng_port, logs_dir=LOGS_DIR, runtime_dir=RUNTIME_DIR,
+            cfg_log=str(eng_cfg.get("log") or ""),
+        )
+        g_engine_tailer.enable_passthrough(jump_to_eof=True)
+        g_engine_tailer.start()
     try:
         while True:
             time.sleep(1.0)
     except KeyboardInterrupt:
         log_stage("提示", "收到退出信号，正在停止全部服务...", "warn", theme_mode)
+        if g_engine_tailer is not None:
+            g_engine_tailer.stop(timeout=0.5)
         tray.stop()
         try:
             import stop_services

@@ -13,6 +13,7 @@
 /_merge_ref/
 /.screenshots/
 /.workbuddy/
+/.mimosa/
 __pycache__/
 *.pyc
 *.pyo

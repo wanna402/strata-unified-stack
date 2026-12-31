@@ -5200,16 +5200,18 @@ class EngineSwitchManager:
         if not log_path or not os.path.isfile(log_path):
             return ""
         try:
-            with open(log_path, "r", encoding="utf-8", errors="replace") as f:
-                if start_offset > 0:
-                    f.seek(start_offset)
-                txt = f.read()
+            size = os.path.getsize(log_path)
+            pos = max(0, min(int(start_offset or 0), size))
+            with open(log_path, "rb") as f:
+                if pos > 0:
+                    f.seek(pos)
+                txt = f.read().decode("utf-8", errors="replace")
             lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
             return " | ".join(lines[-8:])[-max_chars:]
         except Exception:
             return ""
 
-    def _start_new_engine(self, eff_cfg, spec):
+    def _start_new_engine(self, eff_cfg, spec, target_id="", target_name=""):
         if self._start_fn is not None:
             return self._start_fn(eff_cfg, spec)
         if spec["mode"] == "strata" and spec["server_py"] and not os.path.isfile(spec["server_py"]):
@@ -5217,12 +5219,18 @@ class EngineSwitchManager:
         if not spec["cmd"]:
             raise RuntimeError(f"engine.mode={spec['mode']} 未配置启动命令 cmd")
         os.makedirs(self.logs_dir, exist_ok=True)
-        log_path = os.path.join(self.logs_dir, f"{self.backend_port}_{spec['mode']}_{time.strftime('%Y%m%d')}.log")
-        log_fh = open(log_path, "a", encoding="utf-8", errors="replace")
+        log_path = stop_services.engine_log_path(self.backend_port, spec["mode"], logs_dir=self.logs_dir)
+        log_fh = open(log_path, "ab", buffering=0)
         start_offset = 0
         try:
             start_offset = log_fh.tell()
-            log_fh.write(f"\n--- [hot-switch {time.strftime('%Y-%m-%d %H:%M:%S')}] cmd={spec['cmd']} ---\n")
+            label = target_name or (eff_cfg.get("model") or {}).get("name") or target_id or spec["mode"]
+            id_tag = f" ({target_id}, mode={spec['mode']})" if target_id else f" (mode={spec['mode']})"
+            marker = (
+                f"\n=== [HOT-SWITCH] 切换至 {label}{id_tag} [{time.strftime('%Y-%m-%d %H:%M:%S')}] ===\n"
+                f"cmd={spec['cmd']}\n"
+            )
+            log_fh.write(marker.encode("utf-8", errors="replace"))
             log_fh.flush()
             eng = eff_cfg.get("engine") or {}
             low_prio = bool(eng.get("low_priority", True))
@@ -5248,7 +5256,11 @@ class EngineSwitchManager:
                 reserve_cores=reserve_cores,
                 log_fn=lambda m: LOG.write_line("gateway", f"[SWITCH] {m}"),
             )
-            stop_services.write_engine_pid(proc.pid, self.backend_port, runtime_dir=self.runtime_dir)
+            stop_services.write_engine_pid(
+                proc.pid, self.backend_port, runtime_dir=self.runtime_dir,
+                log_path=log_path, log_offset=start_offset,
+                profile_id=target_id, profile_name=label, mode=spec["mode"],
+            )
             with self._lock:
                 self._proc = proc
             return proc, log_path, start_offset
@@ -5281,7 +5293,9 @@ class EngineSwitchManager:
             eff_cfg = launcher.apply_engine_profile(base_cfg, target_profile)
             write_files = self._start_fn is None
             spec = launcher.build_engine_command_and_config(eff_cfg, write_files=write_files)
-            proc, log_path, start_offset = self._start_new_engine(eff_cfg, spec)
+            proc, log_path, start_offset = self._start_new_engine(
+                eff_cfg, spec, target_id=target_id, target_name=target_name,
+            )
 
             # 4) 轮询健康检查等待新引擎就绪
             ready_paths = spec.get("ready_paths") or ["/health", "/v1/models"]

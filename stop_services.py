@@ -55,8 +55,15 @@ def _process_create_time(pid):
         return None
 
 
-def write_engine_pid(pid, port, runtime_dir=None):
-    """原子记录最新拉起的推理引擎 PID（含端口号与可选创建时间），便于停服与热切时完整清理。"""
+def engine_log_path(port, mode="strata", logs_dir=None, day=None):
+    """统一引擎活跃日志文件路径（兼容 strata / basalt / command，按日滚动）。"""
+    safe_mode = "".join(ch if ch.isalnum() or ch in "_-" else "_" for ch in str(mode or "strata").strip().lower()) or "engine"
+    day_str = str(day or time.strftime("%Y%m%d"))
+    return os.path.join(logs_dir or os.path.join(BASE_DIR, "logs"), f"{int(port)}_{safe_mode}_{day_str}.log")
+
+
+def write_engine_pid(pid, port, runtime_dir=None, log_path=None, log_offset=None, profile_id="", profile_name="", mode=""):
+    """原子记录最新拉起的推理引擎 PID（含端口、创建时间与活跃日志位置），便于停服清理与控制台实时跟踪。"""
     p = int(pid or 0)
     if p <= 0:
         return
@@ -69,6 +76,19 @@ def write_engine_pid(pid, port, runtime_dir=None):
         "created_at": _process_create_time(p),
         "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
+    if log_path:
+        payload["log_path"] = os.path.abspath(str(log_path))
+    if log_offset is not None:
+        try:
+            payload["log_offset"] = max(0, int(log_offset))
+        except (TypeError, ValueError):
+            pass
+    if profile_id:
+        payload["profile_id"] = str(profile_id)
+    if profile_name:
+        payload["profile_name"] = str(profile_name)
+    if mode:
+        payload["mode"] = str(mode)
     tmp = f"{path}.tmp.{os.getpid()}"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=2)
