@@ -145,19 +145,29 @@ def kill_recorded_engine_pid(runtime_dir=None):
     return killed
 
 
-def kill_port(port):
+def find_listening_pids(port):
+    """解析 netstat -ano 返回监听指定端口的 PID 集合（强制 ASCII 解码避免 PYTHONUTF8=1 下 GBK 输出致 stdout=None）。"""
     pids = set()
+    if os.name != "nt":
+        return pids
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    res = subprocess.run(["netstat", "-ano"], capture_output=True, text=False, timeout=10, creationflags=flags)
+    out = (res.stdout or b"").decode("ascii", errors="ignore")
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 5 and parts[3] == "LISTENING" and parts[1].rsplit(":", 1)[-1] == str(port) and parts[4].isdigit():
+            pids.add(int(parts[4]))
+    return pids
+
+
+def kill_port(port):
     try:
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        out = subprocess.run(["netstat", "-ano"], capture_output=True, text=True, timeout=10, creationflags=flags).stdout
-        for line in out.splitlines():
-            parts = line.split()
-            if len(parts) >= 5 and parts[3] == "LISTENING" and parts[1].rsplit(":", 1)[-1] == str(port) and parts[4].isdigit():
-                pids.add(parts[4])
-    except Exception:
-        pass
-    for pid in pids:
-        if pid != str(os.getpid()):
+        pids = find_listening_pids(port)
+    except Exception as e:
+        print(f"[STOP] 查询端口 {port} 监听进程失败: {e}", flush=True)
+        return
+    for pid in sorted(pids):
+        if pid != os.getpid():
             kill_pid_tree(pid)
             print(f"[STOP] 已结束端口 {port} 进程 PID={pid}", flush=True)
 

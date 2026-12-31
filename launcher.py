@@ -1502,8 +1502,8 @@ class StrataTrayManager:
             try:
                 import stop_services
                 stop_services.stop_all()
-            except Exception:
-                pass
+            except Exception as e:
+                print(f"[STOP] 停止服务时发生异常: {e}", flush=True)
             if self.icon:
                 self.icon.stop()
             os._exit(0)
@@ -2051,11 +2051,12 @@ def main():
             time.sleep(1.0)
     except KeyboardInterrupt:
         log_stage("提示", "收到退出信号，正在停止全部服务...", "warn", theme_mode)
+        tray.stop()
         try:
             import stop_services
             stop_services.stop_all()
-        except Exception:
-            pass
+        except Exception as e:
+            log_stage("错误", f"停止服务时发生异常: {e}", "err", theme_mode)
 
 
 if __name__ == "__main__":

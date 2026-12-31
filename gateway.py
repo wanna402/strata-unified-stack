@@ -4344,7 +4344,8 @@ def find_listening_pids(p):
     if os.name == "nt":
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         try:
-            out = subprocess.run(["netstat", "-ano"], capture_output=True, text=True, timeout=10, creationflags=flags).stdout
+            res = subprocess.run(["netstat", "-ano"], capture_output=True, text=False, timeout=10, creationflags=flags)
+            out = (res.stdout or b"").decode("ascii", errors="ignore")
             for line in out.splitlines():
                 parts = line.split()
                 if len(parts) >= 5 and parts[3] == "LISTENING" and parts[1].rsplit(":", 1)[-1] == str(p):
@@ -5072,18 +5073,11 @@ class EngineSwitchManager:
             return {"ok": False, "code": 500, "error": f"启动切换任务失败: {exc}"}
 
     def _find_port_pids(self, port):
-        pids = set()
-        if os.name == "nt":
-            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            try:
-                out = subprocess.run(["netstat", "-ano"], capture_output=True, text=True, timeout=10, creationflags=flags).stdout
-                for line in out.splitlines():
-                    parts = line.split()
-                    if len(parts) >= 5 and parts[3] == "LISTENING" and parts[1].rsplit(":", 1)[-1] == str(port) and parts[4].isdigit():
-                        pids.add(int(parts[4]))
-            except Exception:
-                pass
-        return pids
+        try:
+            return stop_services.find_listening_pids(port)
+        except Exception as e:
+            LOG.write_line("gateway", f"[SWITCH] 查询端口 :{port} 监听进程失败: {e}")
+            return set()
 
     def _pid_alive(self, pid):
         p = int(pid or 0)
@@ -5097,7 +5091,8 @@ class EngineSwitchManager:
         if os.name == "nt":
             try:
                 flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                out = subprocess.run(["tasklist", "/FI", f"PID eq {p}", "/NH"], capture_output=True, text=True, timeout=5, creationflags=flags).stdout
+                res = subprocess.run(["tasklist", "/FI", f"PID eq {p}", "/NH"], capture_output=True, text=False, timeout=5, creationflags=flags)
+                out = (res.stdout or b"").decode("ascii", errors="ignore")
                 return str(p) in out
             except Exception:
                 return False
