@@ -19,3 +19,4 @@
 2026-12-31 v1.3.3 - fix(launcher,gateway,stop): unify unbuffered engine log streaming with non-blocking EngineLogTailer across hot-switches (strata/basalt) and ignore /.mimosa/
 2026-12-31 v1.3.4 - fix(gateway): add sticky session effort guard (blocking adaptive & explicit effort jitter, X-Strata-Force-Effort override) and separate PrefixDiagnostics content divergence from effort_changed
 2026-12-31 v1.3.5 - fix(gateway,cluster_mesh): add Output Cap Floor for no-budget/blocked thinking, forward X-Strata-Force-Effort headers cross-node, and log sid/mt_up in [REQ]
+2026-12-31 v1.3.6 - fix(gateway): complete native responses delta and timing fallbacks

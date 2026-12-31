@@ -1765,6 +1765,8 @@ class ConcurrencyQueue:
                     p_eval = max(0, eff_pt - reused)
                     p_ms = float(r.get("prompt_ms") or 0.0)
                     d_ms = float(r.get("decode_ms") or 0.0)
+                    decode_tok_s = float(r.get("decode_tok_s") or 0.0)
+                    ttft_ms = float(r.get("ttft_s") or 0.0) * 1000.0
                     if p_ms > 0 or d_ms > 0:
                         out_t_d = {
                             "source": "metrics",
@@ -1772,6 +1774,8 @@ class ConcurrencyQueue:
                             "prefill_ms": p_ms,
                             "eval_tokens": out_t,
                             "decode_ms": d_ms,
+                            "decode_tok_s": max(0.0, decode_tok_s),
+                            "ttft_ms": max(0.0, ttft_ms),
                             "cached_tokens": reused,
                             "prompt_tokens": eff_pt,
                         }
@@ -1798,6 +1802,8 @@ class ConcurrencyQueue:
                             self._last_timings_at = at
                         p_ms = float(lt.get("prompt_ms") or 0.0)
                         d_ms = float(lt.get("predicted_ms") or 0.0)
+                        decode_tok_s = float(lt.get("predicted_per_second") or 0.0)
+                        ttft_ms = float(lt.get("ttft_ms") or (float(lt.get("ttft_s") or 0.0) * 1000.0))
                         if p_ms > 0 or d_ms > 0:
                             return {
                                 "source": "status_last_timings",
@@ -1805,6 +1811,8 @@ class ConcurrencyQueue:
                                 "prefill_ms": p_ms,
                                 "eval_tokens": max(0, o_n),
                                 "decode_ms": d_ms,
+                                "decode_tok_s": max(0.0, decode_tok_s),
+                                "ttft_ms": max(0.0, ttft_ms),
                                 "cached_tokens": max(0, c_n),
                                 "prompt_tokens": max(0, p_n + c_n),
                             }
@@ -4282,6 +4290,88 @@ def _parse_usage_tokens(usage_obj, prev_p=0, prev_c=0, prev_cac=0, prev_reas=0):
     return p_tok, c_tok, cac_tok, reas_tok
 
 
+_RESPONSES_OUTPUT_DELTA_TYPES = frozenset({
+    "response.reasoning_text.delta",
+    "response.reasoning_summary_text.delta",
+    "response.output_text.delta",
+    "response.function_call_arguments.delta",
+    "response.custom_tool_call_input.delta",
+})
+
+
+def _iter_sse_json_objects(evt_bytes):
+    data_lines = []
+    for ln in evt_bytes.decode("utf-8", errors="ignore").splitlines():
+        s = ln.strip()
+        if not s.startswith("data:"):
+            continue
+        d = s[5:]
+        if d.startswith(" "):
+            d = d[1:]
+        data_lines.append(d)
+    if not data_lines:
+        return
+    candidates = []
+    if len(data_lines) > 1:
+        candidates.append("\n".join(data_lines).strip())
+    candidates.extend(data_lines)
+    for payload_s in candidates:
+        payload_s = payload_s.strip()
+        if not payload_s.startswith("{"):
+            continue
+        try:
+            obj = json.loads(payload_s)
+        except Exception:
+            continue
+        if isinstance(obj, dict):
+            yield obj
+
+
+def _responses_event_has_output(evt_bytes):
+    for obj in _iter_sse_json_objects(evt_bytes):
+        if obj.get("type") not in _RESPONSES_OUTPUT_DELTA_TYPES:
+            continue
+        delta = obj.get("delta")
+        if isinstance(delta, str) and delta:
+            return True
+        if isinstance(delta, dict) and any(isinstance(v, str) and v for v in delta.values()):
+            return True
+    return False
+
+
+def _extract_responses_timings(payload):
+    if not isinstance(payload, dict):
+        return None
+    if isinstance(payload.get("timings"), dict):
+        return payload["timings"]
+    response = payload.get("response")
+    if isinstance(response, dict) and isinstance(response.get("timings"), dict):
+        return response["timings"]
+    return None
+
+
+def _extract_responses_timings_from_sse_event(evt_bytes):
+    if b"timings" not in evt_bytes:
+        return None
+    for obj in _iter_sse_json_objects(evt_bytes):
+        timings = _extract_responses_timings(obj)
+        if timings is not None:
+            return timings
+    return None
+
+
+def _response_ttft_ms(timings):
+    if not isinstance(timings, dict):
+        return None
+    try:
+        value = float(timings.get("ttft_ms") or 0.0)
+        if value <= 0.0:
+            value = float(timings.get("ttft_s") or 0.0) * 1000.0
+    except (TypeError, ValueError):
+        return None
+    return int(round(value)) if value > 0.0 else None
+
+
 def _resolve_display_speed(sm, spd):
     """统一主卡片与 Mesh 本机卡片的实时/展示速度口径：推理中取实时流速度，空闲取本轮有效末值/加权均速。"""
     sm = sm if isinstance(sm, dict) else {}
@@ -4303,6 +4393,10 @@ def _normalize_response_timings(timings):
     p_ms = float(timings.get("prompt_ms") or 0.0)
     d_n = timings.get("predicted_n")
     d_ms = float(timings.get("predicted_ms") or 0.0)
+    try:
+        decode_tok_s = max(0.0, float(timings.get("decode_tok_s") or timings.get("predicted_per_second") or 0.0))
+    except (TypeError, ValueError):
+        decode_tok_s = 0.0
     if p_ms <= 0 and d_ms <= 0:
         return None
     out_t_d = {
@@ -4311,6 +4405,8 @@ def _normalize_response_timings(timings):
         "prefill_ms": max(0.0, p_ms),
         "eval_tokens": max(0, int(d_n or 0)),
         "decode_ms": max(0.0, d_ms),
+        "decode_tok_s": decode_tok_s,
+        "ttft_ms": float(_response_ttft_ms(timings) or 0.0),
         "cached_tokens": max(0, int(timings.get("cache_n") or 0)),
     }
     if timings.get("drafts_offered") is not None:
@@ -5763,7 +5859,8 @@ class StrataGatewayServer(ExclusiveThreadingHTTPServer):
     def record_request_speed(self, model="", p_tok=0, cac_tok=0, c_tok=0,
                              ttft_ms=None, dec_wall_s=None, has_img=False,
                              response_timings=None, t_up=0.0,
-                             allow_backend_poll=True, usage_has_compl=True, log_ctx=None):
+                             allow_backend_poll=True, usage_has_compl=True, log_ctx=None,
+                             native_responses=False):
         """统一采集并按门槛记录 Prefill/Decode 速度，返回用于流水展示的 (ttft_ms, decode_tps)。"""
         eng = _normalize_response_timings(response_timings)
         if (eng is None or eng.get("drafts_offered") is None or eng.get("drafts_accepted") is None) and allow_backend_poll:
@@ -5782,6 +5879,13 @@ class StrataGatewayServer(ExclusiveThreadingHTTPServer):
                     polled = polled2
             if eng is None:
                 eng = polled
+            elif native_responses and isinstance(polled, dict):
+                for key in ("prompt_eval_tokens", "prefill_ms", "eval_tokens", "decode_ms", "cached_tokens", "decode_tok_s", "ttft_ms"):
+                    if not eng.get(key) and polled.get(key) is not None:
+                        eng[key] = polled[key]
+                for key in ("drafts_offered", "drafts_accepted"):
+                    if polled.get(key) is not None:
+                        eng[key] = polled[key]
             elif polled is not None:
                 if polled.get("drafts_offered") is not None:
                     eng["drafts_offered"] = polled["drafts_offered"]
@@ -5797,6 +5901,24 @@ class StrataGatewayServer(ExclusiveThreadingHTTPServer):
             pre_sec = float(eng.get("prefill_ms") or 0.0) / 1000.0
             dec_tok = int(eng.get("eval_tokens") or 0)
             dec_sec = float(eng.get("decode_ms") or 0.0) / 1000.0
+            if native_responses and dec_tok <= 0 and c_tok > 0:
+                dec_tok = int(c_tok)
+            if native_responses and dec_sec <= 0.0 and dec_tok > 0:
+                try:
+                    decode_tok_s = float(eng.get("decode_tok_s") or 0.0)
+                except (TypeError, ValueError):
+                    decode_tok_s = 0.0
+                if decode_tok_s > 0.0:
+                    dec_sec = dec_tok / decode_tok_s
+                elif dec_wall_s is not None and dec_wall_s > 0.0:
+                    wall_s = float(dec_wall_s)
+                    if ttft_ms is None and (eng.get("ttft_ms") or eng.get("prefill_ms")):
+                        fallback_ttft_ms = eng.get("ttft_ms") or eng.get("prefill_ms")
+                        wall_s = max(0.0, wall_s - float(fallback_ttft_ms) / 1000.0)
+                    if wall_s > 0.0:
+                        dec_sec = wall_s
+            if eff_ttft_ms is None and native_responses and eng.get("ttft_ms"):
+                eff_ttft_ms = int(round(float(eng["ttft_ms"])))
             if eff_ttft_ms is None and eng.get("prefill_ms"):
                 eff_ttft_ms = int(round(float(eng["prefill_ms"])))
         else:
@@ -6650,6 +6772,9 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 return
 
         # 自适应难度分级 + 思考/输出解耦
+        native_responses = bool(
+            proto == "responses" and translated_from is None and channel not in ("rental", "local-game")
+        )
         eff_proto = "chat" if translated_from else proto
         in_oc_ef = (body.get("output_config") or {}).get("effort") if isinstance(body.get("output_config"), dict) else None
         in_r_ef = (body.get("reasoning") or {}).get("effort") if isinstance(body.get("reasoning"), dict) else None
@@ -6926,7 +7051,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                         chunk = resp.read(4096)
                         if not chunk:
                             break
-                        if ttft_ms is None:
+                        if ttft_ms is None and not native_responses:
                             ttft_ms = int((time.time() - t_up) * 1000)
                         if buf.endswith(b"\r") and chunk.startswith(b"\n"):
                             buf = buf[:-1] + chunk.replace(b"\r\n", b"\n")
@@ -6936,6 +7061,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
                             anth_started[0] = True
                         while b"\n\n" in buf:
                             evt, buf = buf.split(b"\n\n", 1)
+                            if native_responses and ttft_ms is None and _responses_event_has_output(evt):
+                                ttft_ms = int((time.time() - t_up) * 1000)
                             out_evt = self._process_sse_event(evt, guard_triggered, guard_saved, has_tools, translated_from)
                             with wfile_lock:
                                 try:
@@ -6947,16 +7074,18 @@ class GatewayHandler(BaseHTTPRequestHandler):
                                     cancel_ev.set()
                                     break
                             p_tok, c_tok, cac_tok, reas_tok = _update_usage_from_sse_event(evt, p_tok, c_tok, cac_tok, reas_tok)
-                            et = _extract_timings_from_sse_event(evt)
+                            et = _extract_responses_timings_from_sse_event(evt) if native_responses else _extract_timings_from_sse_event(evt)
                             if et is not None:
                                 stream_timings = et
                         if client_gone[0]:
                             break
                     if buf and not client_gone[0]:
                         if buf.strip():
+                            if native_responses and ttft_ms is None and _responses_event_has_output(buf):
+                                ttft_ms = int((time.time() - t_up) * 1000)
                             out_buf = self._process_sse_event(buf, guard_triggered, guard_saved, has_tools, translated_from)
                             p_tok, c_tok, cac_tok, reas_tok = _update_usage_from_sse_event(buf, p_tok, c_tok, cac_tok, reas_tok)
-                            et = _extract_timings_from_sse_event(buf)
+                            et = _extract_responses_timings_from_sse_event(buf) if native_responses else _extract_timings_from_sse_event(buf)
                             if et is not None:
                                 stream_timings = et
                         else:
@@ -6973,7 +7102,10 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     srv.prefix_diag.check_cache_cliff(upstream_sid, p_tok, cac_tok, fp_info)
                     bill_info = srv.billing.record(bill_key, kname, p_tok, c_tok, cached_tok=cac_tok, images=1 if has_img else 0, bucket_key=bill_bucket, origin_ip_tag=origin_ip_tag)
                     srv.channel_billing.record_outcome(channel, channel_sub, status="ok", prompt_tok=p_tok, completion_tok=c_tok, cached_tok=cac_tok, latency_ms=tot_ms, cost_cny=bill_info["cost_cny"], cost_usd=bill_info["cost_usd"])
-                    dec_wall_s = (t_stream_end - (t_up + ((ttft_ms or 0) / 1000.0))) if ttft_ms is not None else None
+                    if native_responses:
+                        dec_wall_s = max(0.0, t_stream_end - t_up - ((ttft_ms or 0) / 1000.0))
+                    else:
+                        dec_wall_s = (t_stream_end - (t_up + ((ttft_ms or 0) / 1000.0))) if ttft_ms is not None else None
                     eff_ttft_ms, tps = srv.record_request_speed(
                         model=active_model,
                         p_tok=p_tok, cac_tok=cac_tok, c_tok=c_tok,
@@ -6982,12 +7114,18 @@ class GatewayHandler(BaseHTTPRequestHandler):
                         allow_backend_poll=(not client_gone[0]),
                         usage_has_compl=(c_tok > 0),
                         log_ctx={"sid": upstream_sid, "proto": eff_proto, "task": task_label, "effort": adapt_meta.get("effort"), "ms": tot_ms, "status": "OK"},
+                        native_responses=native_responses,
                     )
                     srv.record_recent({"t": time.strftime("%H:%M:%S"), "key": bill_key, "client_name": kname, "channel": channel, "channel_sub": channel_sub, "channel_label": channel_label, "route": "local", "task": task_label, "prompt_tokens": p_tok, "completion_tokens": c_tok, "cached_tokens": cac_tok, "trimmed": guard_triggered, "ttft": f"{eff_ttft_ms}ms" if eff_ttft_ms is not None else "-", "tps": f"{tps:.1f}" if tps else "-", "ms": tot_ms, "status": "OK"})
             else:
                 raw_resp = resp.read()
+                t_resp_end = time.time()
                 data = json.loads(raw_resp.decode("utf-8", errors="replace"))
-                main_resp_timings = data.get("timings") if isinstance(data, dict) and isinstance(data.get("timings"), dict) else None
+                if native_responses:
+                    main_resp_timings = _extract_responses_timings(data)
+                else:
+                    main_resp_timings = data.get("timings") if isinstance(data, dict) and isinstance(data.get("timings"), dict) else None
+                native_ttft_ms = _response_ttft_ms(main_resp_timings) if native_responses else None
                 _, main_u0 = _extract_usage_owner(data)
                 main_p0, main_c0, main_cac0, _ = _parse_usage_tokens(main_u0) if isinstance(main_u0, dict) else (0, 0, 0, 0)
                 # 非流式补刀（与流式补刀共用判定、拼接与让路保序逻辑）
@@ -7056,11 +7194,14 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     eff_ttft_ms, tps = srv.record_request_speed(
                         model=active_model,
                         p_tok=main_p0 or p_tok, cac_tok=main_cac0 or cac_tok, c_tok=main_c0 or c_tok,
-                        ttft_ms=None, dec_wall_s=None, has_img=has_img,
+                        ttft_ms=native_ttft_ms,
+                        dec_wall_s=(max(0.0, t_resp_end - t_up - ((native_ttft_ms or 0) / 1000.0)) if native_responses else None),
+                        has_img=has_img,
                         response_timings=main_resp_timings, t_up=t_up,
                         allow_backend_poll=(cont_rounds == 0),
                         usage_has_compl=bool(main_c0 or c_tok),
                         log_ctx={"sid": upstream_sid, "proto": eff_proto, "task": task_label, "effort": adapt_meta.get("effort"), "ms": tot_ms, "status": f"OK(cont={cont_rounds})" if cont_rounds else "OK"},
+                        native_responses=native_responses,
                     )
                     srv.record_recent({"t": time.strftime("%H:%M:%S"), "key": bill_key, "client_name": kname, "channel": channel, "channel_sub": channel_sub, "channel_label": channel_label, "route": "local", "task": task_label, "prompt_tokens": p_tok, "completion_tokens": c_tok, "cached_tokens": cac_tok, "trimmed": guard_triggered, "ttft": f"{eff_ttft_ms}ms" if eff_ttft_ms is not None else "-", "tps": f"{tps:.1f}" if tps else "-", "ms": tot_ms, "status": f"OK(cont={cont_rounds})" if cont_rounds else "OK"})
                 else:
