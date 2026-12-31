@@ -99,6 +99,15 @@ DEFAULT_NODE_CONFIG = {
             "max_output_cap": 65536,
             "max_total_cap": 114688,
         },
+        "output_floor": {
+            "enabled": True,
+            "low_tokens": 8192,
+            "high_tokens": 12288,
+            "max_tokens": 16384,
+            "min_input_tokens": 256,
+            "min_prompt_tokens": 4096,
+            "allow_low_tool_floor": True,
+        },
         "billing": {
             "standard": "DeepSeek-V4.1-Flash",
             "tier_mode": "auto",

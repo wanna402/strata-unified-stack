@@ -2161,6 +2161,10 @@ _PASS_SESSION_HEADERS = (
     "x-grok-conv-id", "x-grok-session-id",
 )
 _FORCE_EFFORT_HEADERS = ("x-strata-force-effort", "x-force-effort", "x-effort-override")
+_PASS_PEER_HEADERS = _PASS_SESSION_HEADERS + (
+    "X-Client-Channel", "X-Game-Id", "X-Rental-Id", "X-Strata-Rental-Biz",
+    "X-Strata-Force-Effort", "X-Force-Effort", "X-Effort-Override",
+)
 _TRUTHY_HEADER_VALUES = frozenset({"1", "true", "yes", "on", "force"})
 _INJECTED_PREFIXES = (
     "<system-reminder", "<hindsight", "<untrusted-memory", "<compacted-summary",
@@ -3013,8 +3017,56 @@ class DifficultyEngine:
                 m["content"] = [p for p in c if not (isinstance(p, dict) and p.get("type") in ("thinking", "reasoning"))]
 
 
-def decouple_thinking_output(body, n_ctx, est_prompt_tok, meta, pruning_cfg=None, prio=1):
-    """按实时 slot_ctx 缩放解耦思考预算与正文输出预算（保留客户端 <256 热身保护）。"""
+_FLOOR_TOOL_ENG_TASKS = frozenset({
+    "agent_tool", "agent_tool_err", "deep_engineering", "coding_standard",
+    "math_algorithm", "tools", "coding", "math",
+})
+
+
+def resolve_output_floor_config(gateway_cfg, env=None):
+    """读取 gateway.output_floor 配置，优先级：环境变量 > node.patch.json/node.local.json > 默认值。"""
+    environ = os.environ if env is None else env
+    raw = (gateway_cfg or {}).get("output_floor") if isinstance(gateway_cfg, dict) else None
+    cfg = raw if isinstance(raw, dict) else {}
+
+    def _int_or(val, default, floor=256):
+        try:
+            return max(floor, int(val))
+        except (TypeError, ValueError):
+            return default
+
+    enabled = bool(cfg.get("enabled", True))
+    raw_en = str(environ.get("STRATA_MT_FLOOR") or "").strip().lower()
+    if raw_en in ("0", "false", "off", "no"):
+        enabled = False
+    elif raw_en in ("1", "true", "yes", "on"):
+        enabled = True
+
+    low_tokens = _int_or(cfg.get("low_tokens", 8192), 8192)
+    if str(environ.get("STRATA_MT_FLOOR_LOW") or "").strip():
+        low_tokens = _int_or(environ.get("STRATA_MT_FLOOR_LOW"), low_tokens)
+
+    high_tokens = _int_or(cfg.get("high_tokens", 12288), 12288)
+    if str(environ.get("STRATA_MT_FLOOR_HIGH") or "").strip():
+        high_tokens = _int_or(environ.get("STRATA_MT_FLOOR_HIGH"), high_tokens)
+
+    max_tokens = _int_or(cfg.get("max_tokens", 16384), 16384)
+    if str(environ.get("STRATA_MT_FLOOR_MAX") or "").strip():
+        max_tokens = _int_or(environ.get("STRATA_MT_FLOOR_MAX"), max_tokens)
+
+    return {
+        "enabled": enabled,
+        "low_tokens": low_tokens,
+        "high_tokens": high_tokens,
+        "max_tokens": max_tokens,
+        "min_input_tokens": _int_or(cfg.get("min_input_tokens", 256), 256, floor=1),
+        "min_prompt_tokens": _int_or(cfg.get("min_prompt_tokens", 4096), 4096, floor=0),
+        "allow_low_tool_floor": bool(cfg.get("allow_low_tool_floor", True)),
+    }
+
+
+def decouple_thinking_output(body, n_ctx, est_prompt_tok, meta, pruning_cfg=None, prio=1, output_floor_cfg=None, channel="self", task_label=""):
+    """按实时 slot_ctx 缩放解耦思考预算与正文输出预算（保留客户端 <256 热身保护与受控保底抬升）。"""
     if not isinstance(body, dict):
         return 0, 0, False
     if meta.get("client_tiny_cap"):
@@ -3026,15 +3078,18 @@ def decouple_thinking_output(body, n_ctx, est_prompt_tok, meta, pruning_cfg=None
 
     ctk = body.get("chat_template_kwargs")
     anth_th = body.get("thinking") if isinstance(body.get("thinking"), dict) else None
+    eff_lv = str(meta.get("effort") or "").strip().lower()
     thinking_disabled = (
         (isinstance(ctk, dict) and ctk.get("enable_thinking") is False)
         or body.get("enable_thinking") is False
         or (anth_th is not None and anth_th.get("type") == "disabled")
+        or eff_lv in ("off", "none")
     )
     n_ctx = max(8192, int(n_ctx or 131072))
     safe_out_cap = min(max_out_cap, max(2048, int(n_ctx * 0.45)))
     raw_out = meta.get("output_budget") or body.get("max_tokens") or body.get("max_completion_tokens") or 24576
-    out_budget = min(max(256, int(raw_out)), safe_out_cap)
+    raw_out_i = int(raw_out)
+    out_budget = min(max(256, raw_out_i), safe_out_cap)
     body.pop("max_completion_tokens", None)
 
     think_budget = 0
@@ -3067,8 +3122,47 @@ def decouple_thinking_output(body, n_ctx, est_prompt_tok, meta, pruning_cfg=None
                 anth_th["budget_tokens"] = avail_think
         return out_budget, int(body["max_tokens"]), True
 
-    body["max_tokens"] = min(out_budget, ctx_rem)
-    return out_budget, int(body["max_tokens"]), False
+    cur_mt = min(out_budget, ctx_rem)
+    floor_cfg = output_floor_cfg if isinstance(output_floor_cfg, dict) else resolve_output_floor_config(None)
+    vp = str(meta.get("virtual_profile") or "").strip().lower()
+    blocked = bool(meta.get("effort_blocked"))
+    no_bg = bool(meta.get("no_thinking_budget"))
+    task_core = str(task_label or "").strip().lower()
+    if task_core.startswith("auto:"):
+        task_core = task_core[5:]
+    eligible_base = (
+        bool(floor_cfg.get("enabled", True))
+        and str(channel or "self").strip().lower() == "self"
+        and raw_out_i >= int(floor_cfg.get("min_input_tokens", 256))
+        and not thinking_disabled
+        and not meta.get("effort_forced")
+        and vp != "strata-nothink"
+        and not (vp == "strata-fast" and not blocked)
+    )
+    if eligible_base:
+        is_high = eff_lv in ("high", "xhigh", "max")
+        is_low_tool = (
+            bool(floor_cfg.get("allow_low_tool_floor", True))
+            and eff_lv == "low"
+            and task_core in _FLOOR_TOOL_ENG_TASKS
+            and max(0, int(est_prompt_tok or 0)) >= int(floor_cfg.get("min_prompt_tokens", 4096))
+        )
+        if (no_bg and (is_high or is_low_tool)) or ((not no_bg) and blocked and is_high):
+            if eff_lv in ("xhigh", "max"):
+                target_floor = int(floor_cfg.get("max_tokens", 16384))
+            elif eff_lv in ("medium", "high"):
+                target_floor = int(floor_cfg.get("high_tokens", 12288))
+            else:
+                target_floor = int(floor_cfg.get("low_tokens", 8192))
+            new_mt = min(total_cap, target_floor)
+            if new_mt > cur_mt:
+                body["max_tokens"] = new_mt
+                meta["mt_floor_from"] = cur_mt
+                meta["mt_floor_to"] = new_mt
+                return out_budget, new_mt, False
+
+    body["max_tokens"] = cur_mt
+    return out_budget, cur_mt, False
 
 
 # ============================================================
@@ -5578,6 +5672,7 @@ class StrataGatewayServer(ExclusiveThreadingHTTPServer):
         self.text_loop_block = lb_cfg["text_loop_block"]
         self.default_max_tokens = int((profile or {}).get("default_max_tokens") or 24576)
         self.pruning_cfg = gw.get("pruning") or {}
+        self.output_floor_cfg = resolve_output_floor_config(gw)
         self.heartbeat_s = _env_pos_float("STRATA_SSE_HEARTBEAT_S", net.get("sse_heartbeat_s", 5.0))
         self.plugins = PluginHost(node_cfg, base_dir)
         self.key_manager = KeyManager(os.path.join(base_dir, "config", "keys.local.json"))
@@ -6158,7 +6253,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
         headers.update(srv.mesh.build_outbound_headers(peer))
         if peer.get("api_key"):
             headers["Authorization"] = f"Bearer {peer['api_key']}"
-        for sh in _PASS_SESSION_HEADERS + ("X-Client-Channel", "X-Game-Id", "X-Rental-Id", "X-Strata-Rental-Biz"):
+        for sh in _PASS_PEER_HEADERS:
             if self.headers.get(sh):
                 headers[sh] = self.headers[sh]
         conn = resp = None
@@ -6609,16 +6704,23 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 with srv.runtime_lock:
                     srv.runtime_stats["guard_triggers"] += 1
                     srv.runtime_stats["guard_saved_tokens"] += guard_saved
-            decouple_thinking_output(body, slot_ctx, est_tok, adapt_meta, srv.pruning_cfg, prio=prio)
+            decouple_thinking_output(
+                body, slot_ctx, est_tok, adapt_meta, srv.pruning_cfg,
+                prio=prio, output_floor_cfg=srv.output_floor_cfg,
+                channel=channel, task_label=task_label,
+            )
 
         guard_tag = ""
         if adapt_meta.get("effort_blocked"):
             guard_tag += f" blocked={adapt_meta.get('effort_blocked_from')}->{adapt_meta.get('effort_blocked_to')}"
         if adapt_meta.get("effort_forced"):
             guard_tag += f" forced={force_effort_hdr or '1'}"
+        if adapt_meta.get("mt_floor_to"):
+            guard_tag += f" mt_up={adapt_meta.get('mt_floor_from')}->{adapt_meta.get('mt_floor_to')}"
+        short_sid = upstream_sid[:12] if upstream_sid else "-"
         LOG.write_line(
             "gateway",
-            f"[REQ] proto={eff_proto} task={task_label} "
+            f"[REQ] sid={short_sid} proto={eff_proto} task={task_label} "
             f"effort={adapt_meta.get('effort')}({adapt_meta.get('effort_field') or '-'}) "
             f"sticky={bool(adapt_meta.get('sticky'))}{guard_tag} "
             f"in=({in_samp[0]},{in_samp[1]},{in_samp[2]},ef={in_samp[3]},bg={in_samp[4]}) "
