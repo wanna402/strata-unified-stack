@@ -30,3 +30,8 @@
 ## 4. 零重依赖与换行规范
 - 核心代码仅使用 Python 标准库；`pystray`、`PIL`、`psutil` 仅作可选增强，缺失时必须优雅降级。
 - `*.py`、`*.json`、`*.md` 强制 LF；`*.bat`、`*.cmd` 强制 CRLF（见 `.gitattributes`）。
+
+## 5. 集群排查与调优补充规则
+- **默认只读与跨边界追查**：排查网关（`:8081`）异常或性能问题时默认只读，且必须顺查下游引擎日志与配置（如 `logs/8083_*`、对应 `basalt`/`strata` 引擎配置与底层引擎日志如 `H:\basalt\configs\`、`C:\Users\Administrator\.cache\basalt\*\engine.log` 及宿主机内存/GPU），不得止步于 `gateway.py`。
+- **概念与资产边界**：严格区分 `core_sha256`（核心文件联合指纹）与 `git HEAD`；区分真值配置（`config/node.local.json`、`config/node.patch.json`、外部引擎配置）与运行态派生文件（`runtime/active-basalt.json`），单机调优仅允许落盘真值配置，严禁只改会被覆写的运行态文件或触碰第 2 节本地资产。
+- **多模型独立建账**：评估内存/显存上限时，必须按 `总资源 - OS 常驻高点 - 单模型自身固定占用 - 运行缓冲 - 安全留白` 分别计算，严禁用当前运行模型 A 的剩余内存推导模型 B 的上限。
