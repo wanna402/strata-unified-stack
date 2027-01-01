@@ -3599,6 +3599,122 @@ def apply_responses_custom_exec_hint(body):
     return True
 
 
+def apply_static_system_inject(
+    body,
+    profile=None,
+    profiles_doc=None,
+    proto="chat",
+    channel="self",
+    client_tiny_cap=False,
+    output_budget=None,
+    env=None,
+):
+    """按固定静态规则幂等注入系统提示并自动去重（零动态变量依赖，保证多轮 KV 前缀恒定）。"""
+    if not isinstance(body, dict):
+        return "off"
+    environ = os.environ if env is None else env
+    if str(environ.get("STRATA_SYS_INJECT", "")).strip() == "0":
+        return "off"
+    if channel != "self" or proto == "count_tokens" or client_tiny_cap:
+        return "off"
+
+    # 极短输出上限（<= 256，排除 Responses 0/-1 无上限语义）视为探针请求，跳过注入
+    for cap_val in (output_budget, body.get("max_tokens"), body.get("max_completion_tokens"), body.get("max_output_tokens")):
+        if cap_val is None or isinstance(cap_val, bool):
+            continue
+        try:
+            if 0 < int(cap_val) <= 256:
+                return "off"
+        except (TypeError, ValueError):
+            pass
+
+    defaults = (profiles_doc or {}).get("system_inject_defaults") if isinstance(profiles_doc, dict) else None
+    if not isinstance(defaults, dict) or not defaults.get("enabled", True):
+        return "off"
+    candidates = []
+    if isinstance(defaults.get("rules"), list):
+        candidates.extend(defaults["rules"])
+    extra = (profile or {}).get("system_inject_extra") if isinstance(profile, dict) else None
+    if isinstance(extra, list):
+        candidates.extend(extra)
+    if not candidates:
+        return "off"
+
+    # 扫描目标字段与 messages/input 中的 system/developer 文本，避免与前端规则叠罗汉
+    hay_parts = [
+        _extract_text(body.get("instructions")),
+        _extract_text(body.get("system")),
+    ]
+    for seq_key in ("messages", "input"):
+        seq = body.get(seq_key)
+        if not isinstance(seq, list):
+            continue
+        for item in seq:
+            if isinstance(item, dict) and item.get("role") in ("system", "developer"):
+                hay_parts.append(_extract_text(item.get("content")))
+    haystack = "\n".join(p for p in hay_parts if p)
+
+    to_add = []
+    injected_ids = []
+    dedup_count = 0
+    for rule in candidates:
+        if not isinstance(rule, dict):
+            continue
+        txt = str(rule.get("text") or "").strip()
+        if not txt:
+            continue
+        markers = [str(m) for m in (rule.get("dedupe_markers") or []) if m]
+        if any(mk in haystack for mk in markers) or txt in haystack:
+            dedup_count += 1
+            continue
+        to_add.append(txt)
+        injected_ids.append(str(rule.get("id") or f"r{len(injected_ids) + 1}"))
+        haystack = f"{haystack}\n{txt}" if haystack else txt
+
+    if not to_add:
+        return "dedup" if dedup_count > 0 else "off"
+    block = "\n\n".join(to_add)
+
+    if proto == "responses":
+        instr = body.get("instructions")
+        if instr is None or (isinstance(instr, str) and not instr.strip()):
+            body["instructions"] = block
+        elif isinstance(instr, str):
+            body["instructions"] = instr.rstrip() + "\n\n" + block
+        else:
+            return "off"
+    elif proto in ("anthropic", "messages"):
+        sys_val = body.get("system")
+        if sys_val is None or (isinstance(sys_val, str) and not sys_val.strip()):
+            body["system"] = block
+        elif isinstance(sys_val, str):
+            body["system"] = sys_val.rstrip() + "\n\n" + block
+        elif isinstance(sys_val, list):
+            sys_val.append({"type": "text", "text": block})
+        else:
+            return "off"
+    else:
+        msgs = body.get("messages")
+        if not isinstance(msgs, list):
+            body["messages"] = [{"role": "system", "content": block}]
+        else:
+            target_msg = next((m for m in msgs if isinstance(m, dict) and m.get("role") in ("system", "developer")), None)
+            if target_msg is None:
+                msgs.insert(0, {"role": "system", "content": block})
+            else:
+                content = target_msg.get("content")
+                if content is None or (isinstance(content, str) and not content.strip()):
+                    target_msg["content"] = block
+                elif isinstance(content, str):
+                    target_msg["content"] = content.rstrip() + "\n\n" + block
+                elif isinstance(content, list):
+                    content.append({"type": "text", "text": block})
+                else:
+                    return "off"
+
+    return ",".join(injected_ids)
+
+
 def check_responses_loop_block(rg, loop_warn, loop_block, text_loop_block):
     """判定 /v1/responses 四路告警与 409 硬熔断（loop_block==0 时绝不拦截 exact/error/name）。"""
     exact_n = rg["exact"][1]
@@ -6835,6 +6951,16 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 channel=channel, task_label=task_label,
             )
 
+        sys_inj_tag = apply_static_system_inject(
+            body,
+            profile=srv.profile,
+            profiles_doc=srv.profiles_doc,
+            proto=eff_proto,
+            channel=channel,
+            client_tiny_cap=bool(adapt_meta.get("client_tiny_cap")),
+            output_budget=adapt_meta.get("output_budget"),
+        )
+
         guard_tag = ""
         if adapt_meta.get("effort_blocked"):
             guard_tag += f" blocked={adapt_meta.get('effort_blocked_from')}->{adapt_meta.get('effort_blocked_to')}"
@@ -6842,6 +6968,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
             guard_tag += f" forced={force_effort_hdr or '1'}"
         if adapt_meta.get("mt_floor_to"):
             guard_tag += f" mt_up={adapt_meta.get('mt_floor_from')}->{adapt_meta.get('mt_floor_to')}"
+        if sys_inj_tag and sys_inj_tag != "off":
+            guard_tag += f" sys_inj={sys_inj_tag}"
         short_sid = upstream_sid[:12] if upstream_sid else "-"
         LOG.write_line(
             "gateway",

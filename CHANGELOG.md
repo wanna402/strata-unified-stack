@@ -20,3 +20,4 @@
 2026-12-31 v1.3.4 - fix(gateway): add sticky session effort guard (blocking adaptive & explicit effort jitter, X-Strata-Force-Effort override) and separate PrefixDiagnostics content divergence from effort_changed
 2026-12-31 v1.3.5 - fix(gateway,cluster_mesh): add Output Cap Floor for no-budget/blocked thinking, forward X-Strata-Force-Effort headers cross-node, and log sid/mt_up in [REQ]
 2026-12-31 v1.3.6 - fix(gateway): complete native responses delta and timing fallbacks
+2027-01-01 v1.3.7 - feat(gateway,profiles): 新增网关静态规则注入与自动去重、Mistral5 专属中文思考锁定及采样收紧
