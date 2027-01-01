@@ -4178,6 +4178,584 @@ def parse_tool_call_xml(text):
     return (cleaned.strip(), calls) if calls else (text, [])
 
 
+_MISTRAL_ARGS_MARKER = "[ARGS]{"
+
+
+def _is_ascii_ident_char(ch):
+    return bool(ch) and ord(ch) < 128 and (ch.isalnum() or ch in "_-")
+
+
+def _reject_json_constant(val):
+    raise ValueError(f"Non-standard JSON constant: {val}")
+
+
+def _extract_allowed_tool_names(tools):
+    if not isinstance(tools, list):
+        return frozenset()
+    names = set()
+    for t in tools:
+        if not isinstance(t, dict):
+            continue
+        fn = t.get("function") if isinstance(t.get("function"), dict) else None
+        nm = fn.get("name") if fn else t.get("name")
+        if isinstance(nm, str) and nm.strip():
+            names.add(nm.strip())
+    return frozenset(names)
+
+
+def _is_mistral5_family(node_cfg=None, profile=None):
+    fam = str(((node_cfg or {}).get("_meta") or {}).get("model_family") or "").strip().lower()
+    if not fam and isinstance(profile, dict):
+        fam = str(profile.get("family") or "").strip().lower()
+    return fam == "mistral5"
+
+
+def _scan_json_object(text, start_idx):
+    """严格 JSON 字符串/转义感知大括号深度计数。返回 ('ok', end) | ('incomplete', None) | ('invalid', None)。"""
+    n = len(text)
+    if start_idx >= n or text[start_idx] != "{":
+        return "invalid", None
+    depth = 0
+    in_str = False
+    esc = False
+    for i in range(start_idx, n):
+        ch = text[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return "ok", i + 1
+    return "incomplete", None
+
+
+def _parse_strict_json_object(raw_json):
+    try:
+        obj = json.loads(raw_json, parse_constant=_reject_json_constant)
+    except (ValueError, TypeError):
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def _find_mistral_args_trigger(text, allowed_sorted, prev_char=""):
+    """在 text 中查找首个合法边界的 <ToolName>[ARGS]{，返回 (start, name, json_start) 或 None。"""
+    pos = 0
+    marker_len = len(_MISTRAL_ARGS_MARKER)
+    while True:
+        mpos = text.find(_MISTRAL_ARGS_MARKER, pos)
+        if mpos < 0:
+            return None
+        for nm in allowed_sorted:
+            start = mpos - len(nm)
+            if start < 0 or not text.startswith(nm, start):
+                continue
+            left_ch = text[start - 1] if start > 0 else prev_char
+            if not _is_ascii_ident_char(left_ch):
+                return start, nm, mpos + marker_len - 1
+        pos = mpos + marker_len
+
+
+def extract_leaked_mistral_tool_calls(text, allowed_tool_names):
+    """兜底提取 Mistral5 漏吐 [TOOL_CALLS] 的 <ToolName>[ARGS]{...} 裸奔工具调用。"""
+    if not isinstance(text, str) or _MISTRAL_ARGS_MARKER not in text or not allowed_tool_names:
+        return text, []
+    allowed_sorted = tuple(sorted({n for n in allowed_tool_names if isinstance(n, str) and n}, key=len, reverse=True))
+    if not allowed_sorted:
+        return text, []
+    calls = []
+    text_parts = []
+    emit_pos = 0
+    scan_pos = 0
+    while scan_pos < len(text):
+        sub = text[scan_pos:]
+        prev_ch = text[scan_pos - 1] if scan_pos > 0 else ""
+        hit = _find_mistral_args_trigger(sub, allowed_sorted, prev_char=prev_ch)
+        if hit is None:
+            break
+        rel_start, nm, rel_json_start = hit
+        start = scan_pos + rel_start
+        json_start = scan_pos + rel_json_start
+        status, end = _scan_json_object(text, json_start)
+        if status == "ok":
+            raw_json = text[json_start:end]
+            if _parse_strict_json_object(raw_json) is not None:
+                if start > emit_pos:
+                    text_parts.append(text[emit_pos:start])
+                calls.append({"name": nm, "arguments": raw_json})
+                emit_pos = end
+                scan_pos = end
+                continue
+        elif status == "incomplete":
+            break
+        scan_pos = json_start + 1
+    if not calls:
+        return text, []
+    if emit_pos < len(text):
+        text_parts.append(text[emit_pos:])
+    return "".join(text_parts).strip(), calls
+
+
+def _recover_nonstream_mistral_tool_calls(data, allowed_tool_names, wire_proto="chat"):
+    """非流式响应兜底恢复裸奔 <ToolName>[ARGS]{...}。返回恢复的工具名列表（空表示未命中）。"""
+    if not isinstance(data, dict) or not allowed_tool_names:
+        return []
+    recovered_names = []
+    if wire_proto == "anthropic":
+        content = data.get("content")
+        if not isinstance(content, list):
+            return []
+        if any(isinstance(b, dict) and b.get("type") == "tool_use" for b in content):
+            return []
+        new_blocks = []
+        changed = False
+        for blk in content:
+            if isinstance(blk, dict) and blk.get("type") == "text" and isinstance(blk.get("text"), str) and blk["text"]:
+                cleaned, calls = extract_leaked_mistral_tool_calls(blk["text"], allowed_tool_names)
+                if calls:
+                    changed = True
+                    if cleaned:
+                        new_blocks.append({**blk, "text": cleaned})
+                    for tc in calls:
+                        new_blocks.append({
+                            "type": "tool_use",
+                            "id": f"toolu_m5_{secrets.token_hex(8)}",
+                            "name": tc["name"],
+                            "input": json.loads(tc["arguments"]),
+                        })
+                        recovered_names.append(tc["name"])
+                    continue
+            new_blocks.append(blk)
+        if changed:
+            data["content"] = new_blocks
+            data["stop_reason"] = "tool_use"
+        return recovered_names
+
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return []
+    ch0 = choices[0]
+    msg0 = ch0.get("message")
+    if not isinstance(msg0, dict) or msg0.get("tool_calls"):
+        return []
+    txt = msg0.get("content")
+    if not isinstance(txt, str) or not txt:
+        return []
+    cleaned, calls = extract_leaked_mistral_tool_calls(txt, allowed_tool_names)
+    if not calls:
+        return []
+    msg0["content"] = cleaned
+    msg0["tool_calls"] = [
+        {
+            "id": f"call_m5_{secrets.token_hex(8)}",
+            "type": "function",
+            "function": {"name": tc["name"], "arguments": tc["arguments"]},
+        }
+        for tc in calls
+    ]
+    ch0["finish_reason"] = "tool_calls"
+    return [tc["name"] for tc in calls]
+
+
+class _MistralToolBuffer:
+    """流式滑窗缓冲：仅在尾部可能构成 <ToolName>[ARGS]{ 前缀或处于 [ARGS]{ 捕获态时暂缓吐出。"""
+
+    def __init__(self, allowed_tool_names):
+        self._allowed = tuple(sorted({n for n in (allowed_tool_names or ()) if isinstance(n, str) and n}, key=len, reverse=True))
+        self._triggers = tuple(f"{n}{_MISTRAL_ARGS_MARKER}" for n in self._allowed)
+        self._first_chars = frozenset(t[0] for t in self._triggers if t)
+        self._max_trig_len = max((len(t) for t in self._triggers), default=0)
+        self._buf = ""
+        self._prev_char = ""
+
+    def _safe_prefix_len(self, text):
+        if not self._triggers or not text:
+            return len(text)
+        start_i = max(0, len(text) - self._max_trig_len + 1)
+        for i in range(start_i, len(text)):
+            ch = text[i]
+            if ch not in self._first_chars:
+                continue
+            left_ch = text[i - 1] if i > 0 else self._prev_char
+            if _is_ascii_ident_char(left_ch):
+                continue
+            tail = text[i:]
+            for trig in self._triggers:
+                if trig.startswith(tail):
+                    return i
+        return len(text)
+
+    def feed(self, chunk):
+        if not chunk:
+            return []
+        self._buf += chunk
+        out = []
+        while self._buf:
+            hit = _find_mistral_args_trigger(self._buf, self._allowed, prev_char=self._prev_char)
+            if hit is None:
+                safe = self._safe_prefix_len(self._buf)
+                if safe > 0:
+                    seg = self._buf[:safe]
+                    out.append(("text", seg))
+                    self._prev_char = seg[-1]
+                    self._buf = self._buf[safe:]
+                break
+            start, nm, json_start = hit
+            if start > 0:
+                seg = self._buf[:start]
+                out.append(("text", seg))
+                self._prev_char = seg[-1]
+                self._buf = self._buf[start:]
+                json_start -= start
+                start = 0
+            status, end = _scan_json_object(self._buf, json_start)
+            if status == "incomplete":
+                break
+            if status == "ok":
+                raw_json = self._buf[json_start:end]
+                if _parse_strict_json_object(raw_json) is not None:
+                    out.append(("tool_call", nm, raw_json))
+                    self._prev_char = "}"
+                    self._buf = self._buf[end:]
+                    continue
+            # JSON 校验失败：原样放行触发片段，继续扫描后续内容
+            bad_end = end if status == "ok" else (json_start + 1)
+            seg = self._buf[:bad_end]
+            out.append(("text", seg))
+            self._prev_char = seg[-1]
+            self._buf = self._buf[bad_end:]
+        return out
+
+    def flush(self):
+        if not self._buf:
+            return []
+        seg = self._buf
+        self._buf = ""
+        self._prev_char = seg[-1]
+        return [("text", seg)]
+
+
+class _MistralToolStreamRecoverer:
+    """SSE 流式兜底恢复器，兼容原生 Anthropic /v1/messages 与 OpenAI /v1/chat/completions。"""
+
+    def __init__(self, allowed_tool_names, wire_proto="anthropic"):
+        self.wire_proto = wire_proto
+        self.buf = _MistralToolBuffer(allowed_tool_names)
+        self.recovered_names = []
+        self._deferred_ws = ""
+        self._next_idx = 0
+        self._idx_map = {}
+        self._text_active_orig_idx = None
+        self._text_block_idx = None
+        self._text_open = False
+        self._text_emitted_any = False
+        self._chunk_id = "chatcmpl-gw"
+        self._chunk_model = ""
+        self._chunk_created = 0
+        self._next_tc_idx = 0
+
+    @staticmethod
+    def _anth_evt(evt_type, payload):
+        return f"event: {evt_type}\ndata: {json.dumps(payload, ensure_ascii=False)}".encode("utf-8")
+
+    def _emit_items(self, items, flush_ws=False):
+        out = []
+        if self.wire_proto == "anthropic":
+            for kind, *rest in items:
+                if kind == "text":
+                    txt = rest[0]
+                    if not txt:
+                        continue
+                    if not self._text_open and self.recovered_names and not txt.strip() and not flush_ws:
+                        self._deferred_ws += txt
+                        continue
+                    if self._deferred_ws:
+                        txt = self._deferred_ws + txt
+                        self._deferred_ws = ""
+                    if not self._text_open:
+                        if self._text_block_idx is None:
+                            self._text_block_idx = self._next_idx
+                            self._next_idx += 1
+                        out.append(self._anth_evt("content_block_start", {
+                            "type": "content_block_start",
+                            "index": self._text_block_idx,
+                            "content_block": {"type": "text", "text": ""},
+                        }))
+                        self._text_open = True
+                    self._text_emitted_any = True
+                    out.append(self._anth_evt("content_block_delta", {
+                        "type": "content_block_delta",
+                        "index": self._text_block_idx,
+                        "delta": {"type": "text_delta", "text": txt},
+                    }))
+                elif kind == "tool_call":
+                    nm, raw_json = rest
+                    self._deferred_ws = ""
+                    if self._text_open:
+                        out.append(self._anth_evt("content_block_stop", {
+                            "type": "content_block_stop",
+                            "index": self._text_block_idx,
+                        }))
+                        self._text_open = False
+                        self._text_block_idx = None
+                    if self._text_block_idx is not None:
+                        tc_idx = self._text_block_idx
+                        self._text_block_idx = None
+                    else:
+                        tc_idx = self._next_idx
+                        self._next_idx += 1
+                    tid = f"toolu_m5_{secrets.token_hex(8)}"
+                    out.append(self._anth_evt("content_block_start", {
+                        "type": "content_block_start",
+                        "index": tc_idx,
+                        "content_block": {"type": "tool_use", "id": tid, "name": nm, "input": {}},
+                    }))
+                    out.append(self._anth_evt("content_block_delta", {
+                        "type": "content_block_delta",
+                        "index": tc_idx,
+                        "delta": {"type": "input_json_delta", "partial_json": raw_json},
+                    }))
+                    out.append(self._anth_evt("content_block_stop", {
+                        "type": "content_block_stop",
+                        "index": tc_idx,
+                    }))
+                    self.recovered_names.append(nm)
+            return out
+
+        for kind, *rest in items:
+            if kind == "text":
+                txt = rest[0]
+                if not txt:
+                    continue
+                if self.recovered_names and not txt.strip() and not flush_ws:
+                    self._deferred_ws += txt
+                    continue
+                if self._deferred_ws:
+                    txt = self._deferred_ws + txt
+                    self._deferred_ws = ""
+                out.append(_sse_chunk(self._chunk_id, self._chunk_model, self._chunk_created, {"content": txt}, None).rstrip(b"\n"))
+            elif kind == "tool_call":
+                nm, raw_json = rest
+                self._deferred_ws = ""
+                tc_delta = [{
+                    "index": self._next_tc_idx,
+                    "id": f"call_m5_{secrets.token_hex(8)}",
+                    "type": "function",
+                    "function": {"name": nm, "arguments": raw_json},
+                }]
+                self._next_tc_idx += 1
+                out.append(_sse_chunk(self._chunk_id, self._chunk_model, self._chunk_created, {"tool_calls": tc_delta}, None).rstrip(b"\n"))
+                self.recovered_names.append(nm)
+        return out
+
+    def _flush_pending(self):
+        items = self.buf.flush()
+        if items:
+            return self._emit_items(items, flush_ws=True)
+        # 仅在未恢复 tool_use 时冲刷纯空白，避免 tool_use 块后出现多余空换行块
+        if self._deferred_ws and not self.recovered_names:
+            ws = self._deferred_ws
+            self._deferred_ws = ""
+            return self._emit_items([("text", ws)], flush_ws=True)
+        self._deferred_ws = ""
+        return []
+
+    def process_event(self, evt_bytes):
+        if self.wire_proto == "anthropic":
+            return self._process_anthropic_event(evt_bytes)
+        return self._process_chat_event(evt_bytes)
+
+    def _process_anthropic_event(self, evt_bytes):
+        lines = evt_bytes.decode("utf-8", errors="replace").splitlines()
+        data_raw = None
+        for ln in lines:
+            if ln.startswith("data:"):
+                data_raw = ln[5:].strip()
+        if not data_raw or not data_raw.startswith("{"):
+            return [evt_bytes]
+        try:
+            j = json.loads(data_raw)
+        except Exception:
+            return [evt_bytes]
+        if not isinstance(j, dict):
+            return [evt_bytes]
+        etype = j.get("type")
+
+        if etype == "content_block_start":
+            orig_idx = int(j.get("index", 0))
+            cb = j.get("content_block") if isinstance(j.get("content_block"), dict) else {}
+            cb_type = cb.get("type")
+            out = []
+            if self._text_active_orig_idx is not None:
+                out.extend(self._flush_pending())
+                if self._text_open:
+                    out.append(self._anth_evt("content_block_stop", {"type": "content_block_stop", "index": self._text_block_idx}))
+                    self._text_open = False
+                self._text_active_orig_idx = None
+                self._text_block_idx = None
+            mapped_idx = self._next_idx
+            self._next_idx += 1
+            self._idx_map[orig_idx] = mapped_idx
+            if cb_type == "text":
+                self._text_active_orig_idx = orig_idx
+                self._text_block_idx = mapped_idx
+                self._text_open = False
+                self._text_emitted_any = False
+                init_txt = cb.get("text")
+                if isinstance(init_txt, str) and init_txt:
+                    out.extend(self._emit_items(self.buf.feed(init_txt)))
+                return out
+            j["index"] = mapped_idx
+            out.append(self._anth_evt("content_block_start", j))
+            return out
+
+        if etype == "content_block_delta":
+            orig_idx = int(j.get("index", 0))
+            delta = j.get("delta") if isinstance(j.get("delta"), dict) else {}
+            if orig_idx == self._text_active_orig_idx and delta.get("type") == "text_delta" and isinstance(delta.get("text"), str):
+                return self._emit_items(self.buf.feed(delta["text"]))
+            if orig_idx in self._idx_map:
+                j["index"] = self._idx_map[orig_idx]
+            return [self._anth_evt("content_block_delta", j)]
+
+        if etype == "content_block_stop":
+            orig_idx = int(j.get("index", 0))
+            if orig_idx == self._text_active_orig_idx:
+                out = self._flush_pending()
+                if self._text_open:
+                    out.append(self._anth_evt("content_block_stop", {"type": "content_block_stop", "index": self._text_block_idx}))
+                    self._text_open = False
+                elif not self._text_emitted_any and not self.recovered_names:
+                    idx = self._text_block_idx if self._text_block_idx is not None else self._next_idx
+                    out.append(self._anth_evt("content_block_start", {"type": "content_block_start", "index": idx, "content_block": {"type": "text", "text": ""}}))
+                    out.append(self._anth_evt("content_block_stop", {"type": "content_block_stop", "index": idx}))
+                self._text_active_orig_idx = None
+                self._text_block_idx = None
+                return out
+            if orig_idx in self._idx_map:
+                j["index"] = self._idx_map[orig_idx]
+            return [self._anth_evt("content_block_stop", j)]
+
+        if etype == "message_delta":
+            out = []
+            if self._text_active_orig_idx is not None:
+                out.extend(self._flush_pending())
+                if self._text_open:
+                    out.append(self._anth_evt("content_block_stop", {"type": "content_block_stop", "index": self._text_block_idx}))
+                    self._text_open = False
+                self._text_active_orig_idx = None
+                self._text_block_idx = None
+            if self.recovered_names:
+                delta = j.get("delta") if isinstance(j.get("delta"), dict) else {}
+                delta["stop_reason"] = "tool_use"
+                j["delta"] = delta
+            out.append(self._anth_evt("message_delta", j))
+            return out
+
+        if etype == "message_stop":
+            out = []
+            if self._text_active_orig_idx is not None:
+                out.extend(self._flush_pending())
+                if self._text_open:
+                    out.append(self._anth_evt("content_block_stop", {"type": "content_block_stop", "index": self._text_block_idx}))
+                    self._text_open = False
+                self._text_active_orig_idx = None
+                self._text_block_idx = None
+            out.append(evt_bytes)
+            return out
+
+        return [evt_bytes]
+
+    def _process_chat_event(self, evt_bytes):
+        lines = evt_bytes.decode("utf-8", errors="replace").splitlines()
+        out = []
+        for ln in lines:
+            s = ln.strip()
+            if not s or s.startswith(":"):
+                if s:
+                    out.append(s.encode("utf-8"))
+                continue
+            if not s.startswith("data:"):
+                out.append(ln.encode("utf-8"))
+                continue
+            payload_s = s[5:].strip()
+            if payload_s == "[DONE]":
+                out.extend(self._flush_pending())
+                out.append(b"data: [DONE]")
+                continue
+            if not payload_s.startswith("{"):
+                out.append(ln.encode("utf-8"))
+                continue
+            try:
+                j = json.loads(payload_s)
+            except Exception:
+                out.append(ln.encode("utf-8"))
+                continue
+            if not isinstance(j, dict):
+                out.append(ln.encode("utf-8"))
+                continue
+            if j.get("id"):
+                self._chunk_id = j["id"]
+            if j.get("model"):
+                self._chunk_model = j["model"]
+            if j.get("created"):
+                self._chunk_created = j["created"]
+            choices = j.get("choices")
+            if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                out.append(b"data: " + json.dumps(j, ensure_ascii=False).encode("utf-8"))
+                continue
+            ch0 = choices[0]
+            delta = ch0.get("delta") if isinstance(ch0.get("delta"), dict) else None
+            fin = ch0.get("finish_reason")
+            if delta and delta.get("tool_calls"):
+                out.extend(self._flush_pending())
+                out.append(b"data: " + json.dumps(j, ensure_ascii=False).encode("utf-8"))
+                continue
+            if delta and isinstance(delta.get("content"), str) and delta["content"]:
+                content_txt = delta["content"]
+                other_delta = {k: v for k, v in delta.items() if k != "content"}
+                if other_delta:
+                    j_other = copy.deepcopy(j)
+                    j_other["choices"][0]["delta"] = other_delta
+                    j_other["choices"][0]["finish_reason"] = None
+                    out.append(b"data: " + json.dumps(j_other, ensure_ascii=False).encode("utf-8"))
+                out.extend(self._emit_items(self.buf.feed(content_txt)))
+                if fin is not None:
+                    out.extend(self._flush_pending())
+                    j_fin = copy.deepcopy(j)
+                    j_fin["choices"][0]["delta"] = {}
+                    if self.recovered_names:
+                        j_fin["choices"][0]["finish_reason"] = "tool_calls"
+                    out.append(b"data: " + json.dumps(j_fin, ensure_ascii=False).encode("utf-8"))
+                continue
+            if fin is not None:
+                out.extend(self._flush_pending())
+                if self.recovered_names:
+                    ch0["finish_reason"] = "tool_calls"
+                out.append(b"data: " + json.dumps(j, ensure_ascii=False).encode("utf-8"))
+                continue
+            out.append(b"data: " + json.dumps(j, ensure_ascii=False).encode("utf-8"))
+        return out
+
+    def flush(self):
+        out = self._flush_pending()
+        if self.wire_proto == "anthropic" and self._text_open:
+            out.append(self._anth_evt("content_block_stop", {"type": "content_block_stop", "index": self._text_block_idx}))
+            self._text_open = False
+            self._text_active_orig_idx = None
+            self._text_block_idx = None
+        return out
+
+
 def translate_anthropic_to_openai(body, model_name):
     msgs = []
     sys_p = body.get("system")
@@ -7164,6 +7742,12 @@ class GatewayHandler(BaseHTTPRequestHandler):
 
         fp_info, _div = srv.prefix_diag.fingerprint(body, upstream_sid, target_path, effort=str(adapt_meta.get("effort") or ""))
         has_tools = bool(body.get("tools"))
+        mistral_tool_names = (
+            _extract_allowed_tool_names(body.get("tools"))
+            if (has_tools and proto in ("anthropic", "chat") and _is_mistral5_family(srv.node_cfg, srv.profile))
+            else frozenset()
+        )
+        wire_proto = "chat" if translated_from else proto
         send_bytes = json.dumps(body, ensure_ascii=False).encode("utf-8")
 
         # 单槽排队 + 全阶段保活 + 断连秒摘除
@@ -7356,6 +7940,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     p_tok = c_tok = cac_tok = reas_tok = 0
                     stream_timings = None
                     buf = b""
+                    m5_recoverer = _MistralToolStreamRecoverer(mistral_tool_names, wire_proto=wire_proto) if mistral_tool_names else None
                     while not cancel_ev.is_set():
                         chunk = resp.read(4096)
                         if not chunk:
@@ -7373,15 +7958,18 @@ class GatewayHandler(BaseHTTPRequestHandler):
                             if native_responses and ttft_ms is None and _responses_event_has_output(evt):
                                 ttft_ms = int((time.time() - t_up) * 1000)
                             out_evt = self._process_sse_event(evt, guard_triggered, guard_saved, has_tools, translated_from)
-                            with wfile_lock:
-                                try:
-                                    self.wfile.write(out_evt + b"\n\n")
-                                    self.wfile.flush()
-                                    last_write[0] = time.monotonic()
-                                except (BrokenPipeError, ConnectionResetError, OSError):
-                                    client_gone[0] = True
-                                    cancel_ev.set()
-                                    break
+                            out_evts = m5_recoverer.process_event(out_evt) if m5_recoverer is not None else [out_evt]
+                            if out_evts:
+                                payload_bytes = b"".join(item + b"\n\n" for item in out_evts)
+                                with wfile_lock:
+                                    try:
+                                        self.wfile.write(payload_bytes)
+                                        self.wfile.flush()
+                                        last_write[0] = time.monotonic()
+                                    except (BrokenPipeError, ConnectionResetError, OSError):
+                                        client_gone[0] = True
+                                        cancel_ev.set()
+                                        break
                             p_tok, c_tok, cac_tok, reas_tok = _update_usage_from_sse_event(evt, p_tok, c_tok, cac_tok, reas_tok)
                             et = _extract_responses_timings_from_sse_event(evt) if native_responses else _extract_timings_from_sse_event(evt)
                             if et is not None:
@@ -7393,18 +7981,35 @@ class GatewayHandler(BaseHTTPRequestHandler):
                             if native_responses and ttft_ms is None and _responses_event_has_output(buf):
                                 ttft_ms = int((time.time() - t_up) * 1000)
                             out_buf = self._process_sse_event(buf, guard_triggered, guard_saved, has_tools, translated_from)
+                            out_evts = m5_recoverer.process_event(out_buf) if m5_recoverer is not None else [out_buf]
                             p_tok, c_tok, cac_tok, reas_tok = _update_usage_from_sse_event(buf, p_tok, c_tok, cac_tok, reas_tok)
                             et = _extract_responses_timings_from_sse_event(buf) if native_responses else _extract_timings_from_sse_event(buf)
                             if et is not None:
                                 stream_timings = et
                         else:
-                            out_buf = buf
-                        with wfile_lock:
-                            try:
-                                self.wfile.write(out_buf)
-                                self.wfile.flush()
-                            except Exception:
-                                pass
+                            out_evts = [] if m5_recoverer is not None else [buf]
+                        if m5_recoverer is not None:
+                            out_evts.extend(m5_recoverer.flush())
+                        if out_evts:
+                            payload_bytes = b"".join((item + b"\n\n") if m5_recoverer is not None else item for item in out_evts)
+                            with wfile_lock:
+                                try:
+                                    self.wfile.write(payload_bytes)
+                                    self.wfile.flush()
+                                except Exception:
+                                    pass
+                    elif m5_recoverer is not None and not client_gone[0]:
+                        flushed = m5_recoverer.flush()
+                        if flushed:
+                            payload_bytes = b"".join(item + b"\n\n" for item in flushed)
+                            with wfile_lock:
+                                try:
+                                    self.wfile.write(payload_bytes)
+                                    self.wfile.flush()
+                                except Exception:
+                                    pass
+                    if m5_recoverer is not None and m5_recoverer.recovered_names:
+                        LOG.write_line("gateway", f"[MISTRAL-TOOL-RECOVER] count={len(m5_recoverer.recovered_names)} tools={','.join(m5_recoverer.recovered_names)}")
                     t_stream_end = time.time()
                     tot_ms = int((t_stream_end - t0) * 1000)
                     srv.ctx_guard.calibrate(est_tok, p_tok)
@@ -7481,6 +8086,11 @@ class GatewayHandler(BaseHTTPRequestHandler):
                         cont_prompt += int(c_u.get("prompt_tokens") or 0)
                         if c_tools or not c_text or _looks_done(msg0["content"]):
                             break
+                # Mistral5 裸奔 ToolName[ARGS]{...} 兜底恢复（仅限携带 tools 且命中 mistral5 家族）
+                if mistral_tool_names:
+                    m5_names = _recover_nonstream_mistral_tool_calls(data, mistral_tool_names, wire_proto=wire_proto)
+                    if m5_names:
+                        LOG.write_line("gateway", f"[MISTRAL-TOOL-RECOVER] count={len(m5_names)} tools={','.join(m5_names)}")
                 # 假 <tool_call> 消毒（无 tools 时）
                 if not has_tools and isinstance(data, dict) and data.get("choices"):
                     m0 = data["choices"][0].get("message") or {}
