@@ -21,3 +21,4 @@
 2026-12-31 v1.3.5 - fix(gateway,cluster_mesh): add Output Cap Floor for no-budget/blocked thinking, forward X-Strata-Force-Effort headers cross-node, and log sid/mt_up in [REQ]
 2026-12-31 v1.3.6 - fix(gateway): complete native responses delta and timing fallbacks
 2027-01-01 v1.3.7 - feat(gateway,profiles): 新增网关静态规则注入与自动去重、Mistral5 专属中文思考锁定及采样收紧
+2027-01-01 v1.3.8 - feat(mesh,gateway): 支持 peer.alias_map 精确一对一跨机别名改写及透传 anthropic-version/anthropic-beta 请求头

@@ -2172,6 +2172,7 @@ _FORCE_EFFORT_HEADERS = ("x-strata-force-effort", "x-force-effort", "x-effort-ov
 _PASS_PEER_HEADERS = _PASS_SESSION_HEADERS + (
     "X-Client-Channel", "X-Game-Id", "X-Rental-Id", "X-Strata-Rental-Biz",
     "X-Strata-Force-Effort", "X-Force-Effort", "X-Effort-Override",
+    "anthropic-version", "anthropic-beta",
 )
 _TRUTHY_HEADER_VALUES = frozenset({"1", "true", "yes", "on", "force"})
 _INJECTED_PREFIXES = (

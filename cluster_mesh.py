@@ -514,16 +514,23 @@ class PeerCircuitBreaker:
 
 
 def _peer_matches_model(peer, model_name):
-    """检查请求模型名是否显式命中 peer 的 models / aliases / local_model_id。返回 (hit, canonical_id)。"""
+    """检查请求模型名是否显式命中 peer 的 models / alias_map / aliases / local_model_id。返回 (hit, canonical_id)。"""
     low = str(model_name or "").strip().lower()
     if not low:
         return False, ""
     models = [str(x).strip() for x in (peer.get("models") or []) if str(x).strip()]
+    alias_map = peer.get("alias_map")
     aliases = [str(x).strip() for x in (peer.get("aliases") or []) if str(x).strip()]
     default_canon = models[0] if models else ""
     for m in models:
         if m.lower() == low:
             return True, m
+    if isinstance(alias_map, dict):
+        for k, v in alias_map.items():
+            ks = str(k).strip() if isinstance(k, str) else ""
+            vs = str(v).strip() if isinstance(v, str) else ""
+            if ks and vs and ks.lower() == low:
+                return True, vs
     for a in aliases:
         if a.lower() == low:
             return True, default_canon or a
