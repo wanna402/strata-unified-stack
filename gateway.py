@@ -17,6 +17,7 @@ import collections
 import copy
 import datetime
 import difflib
+import faulthandler
 import hashlib
 import http.client
 import ipaddress
@@ -33,6 +34,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -48,22 +50,200 @@ import launcher
 import stop_services
 from dashboard import render_dashboard_html
 
-if sys.platform == "win32":
-    if sys.stdout is None:
-        sys.stdout = open(os.devnull, "w", encoding="utf-8")
-    if sys.stderr is None:
-        sys.stderr = open(os.devnull, "w", encoding="utf-8")
-    try:
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-    except Exception:
-        pass
-
 LOGS_DIR = os.environ.get("STRATA_LOGS_DIR") or os.path.join(BASE_DIR, "logs")
 RUNTIME_DIR = os.environ.get("STRATA_RUNTIME_DIR") or os.path.join(BASE_DIR, "runtime")
 CONFIG_DIR = os.path.join(BASE_DIR, "config")
 os.makedirs(LOGS_DIR, exist_ok=True)
 os.makedirs(RUNTIME_DIR, exist_ok=True)
+
+CRASH_LOG_MAX_BYTES = 5 * 1024 * 1024
+_CRASH_LOCK = threading.Lock()
+_CRASH_STATE = {"installed": False, "logs_dir": "", "fp": None, "path": ""}
+_ORIG_EXCEPTHOOK = sys.excepthook
+_ORIG_THREADING_EXCEPTHOOK = getattr(threading, "excepthook", None)
+_EXIT_STATE = {"installed": False, "logs_dir": "", "logged": False, "reason": "normal", "orig_handlers": {}}
+
+
+def _is_windowless_process():
+    exe = os.path.basename(sys.executable or "").lower()
+    return (sys.stderr is None) or (exe in ("pythonw.exe", "pythonw"))
+
+
+def _rotate_crash_log_if_needed(crash_path, max_bytes=CRASH_LOG_MAX_BYTES):
+    """启动时若崩溃日志超过阈值，则原子覆盖轮转为 .prev。"""
+    try:
+        if os.path.isfile(crash_path) and os.path.getsize(crash_path) > int(max_bytes):
+            os.replace(crash_path, f"{crash_path}.prev")
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def _write_crash_text(fp, text):
+    if fp is None or fp.closed:
+        return
+    with _CRASH_LOCK:
+        try:
+            fp.write(text)
+            fp.flush()
+        except Exception:
+            pass
+
+
+def install_crash_blackbox(
+    logs_dir=None,
+    max_bytes=CRASH_LOG_MAX_BYTES,
+    redirect_stderr=False,
+    enable_fault=True,
+    force=False,
+):
+    """启用 gateway_crash.log 轮转、faulthandler 与主/子线程未捕获异常黑匣子。"""
+    target_dir = logs_dir or LOGS_DIR
+    if not force and _CRASH_STATE["installed"] and _CRASH_STATE["logs_dir"] == target_dir:
+        fp = _CRASH_STATE["fp"]
+        if redirect_stderr and fp is not None and not fp.closed:
+            sys.stderr = fp
+        return dict(_CRASH_STATE)
+
+    os.makedirs(target_dir, exist_ok=True)
+    crash_path = os.path.join(target_dir, "gateway_crash.log")
+    rotated = _rotate_crash_log_if_needed(crash_path, max_bytes=max_bytes)
+
+    old_fp = _CRASH_STATE.get("fp")
+    try:
+        fp = open(crash_path, "a", encoding="utf-8", errors="replace", buffering=1)
+    except OSError:
+        fp = open(os.devnull, "w", encoding="utf-8")
+
+    if redirect_stderr:
+        sys.stderr = fp
+
+    if enable_fault:
+        try:
+            faulthandler.enable(file=fp, all_threads=True)
+        except Exception:
+            pass
+
+    def _crash_excepthook(exc_type, exc_value, exc_tb):
+        if issubclass(exc_type, KeyboardInterrupt):
+            _EXIT_STATE["reason"] = "signal:KeyboardInterrupt"
+            if callable(_ORIG_EXCEPTHOOK):
+                _ORIG_EXCEPTHOOK(exc_type, exc_value, exc_tb)
+            return
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        _EXIT_STATE["reason"] = f"uncaught:{exc_type.__name__}"
+        tb_txt = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+        _write_crash_text(fp, f"[{ts}] [UNCAUGHT-MAIN] {exc_type.__name__}: {exc_value}\n{tb_txt}")
+        if callable(_ORIG_EXCEPTHOOK) and sys.stderr is not fp and sys.stderr is not None:
+            _ORIG_EXCEPTHOOK(exc_type, exc_value, exc_tb)
+
+    def _crash_threading_excepthook(args):
+        if args.exc_type is not None and issubclass(args.exc_type, SystemExit):
+            return
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        tname = getattr(getattr(args, "thread", None), "name", "unknown")
+        exc_name = getattr(args.exc_type, "__name__", str(args.exc_type))
+        tb_txt = "".join(traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback))
+        _write_crash_text(fp, f"[{ts}] [UNCAUGHT-THREAD:{tname}] {exc_name}: {args.exc_value}\n{tb_txt}")
+        if callable(_ORIG_THREADING_EXCEPTHOOK) and sys.stderr is not fp and sys.stderr is not None:
+            _ORIG_THREADING_EXCEPTHOOK(args)
+
+    sys.excepthook = _crash_excepthook
+    if hasattr(threading, "excepthook"):
+        threading.excepthook = _crash_threading_excepthook
+
+    _CRASH_STATE.update({
+        "installed": True,
+        "logs_dir": target_dir,
+        "fp": fp,
+        "path": crash_path,
+        "rotated": rotated,
+    })
+    if old_fp is not None and old_fp is not fp and old_fp not in (sys.stdout, sys.stderr):
+        try:
+            old_fp.close()
+        except Exception:
+            pass
+    return dict(_CRASH_STATE)
+
+
+def _write_exit_log_direct(logs_dir, reason):
+    """直接追加 [EXIT] 记录到当日 8081_gateway_YYYYMMDD.log（不抢 LOG._lock 防信号死锁）。"""
+    try:
+        os.makedirs(logs_dir, exist_ok=True)
+        day = time.strftime("%Y%m%d")
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        path = os.path.join(logs_dir, f"8081_gateway_{day}.log")
+        line = f"[{ts}] [EXIT] reason={reason} pid={os.getpid()}\n"
+        with open(path, "a", encoding="utf-8", errors="replace") as fp:
+            fp.write(line)
+            fp.flush()
+    except Exception:
+        pass
+
+
+def _record_exit_once(reason=None, logs_dir=None):
+    if _EXIT_STATE["logged"]:
+        return False
+    _EXIT_STATE["logged"] = True
+    eff_reason = reason or _EXIT_STATE.get("reason") or "normal"
+    _EXIT_STATE["reason"] = eff_reason
+    _write_exit_log_direct(logs_dir or _EXIT_STATE.get("logs_dir") or LOGS_DIR, eff_reason)
+    return True
+
+
+def install_exit_hooks(logs_dir=None):
+    """注册 atexit 与 SIGINT/SIGTERM（Windows 含 SIGBREAK）退出留痕，不改变原有退出码与清理。"""
+    target_dir = logs_dir or LOGS_DIR
+    if _EXIT_STATE["installed"] and _EXIT_STATE["logs_dir"] == target_dir:
+        return
+    _EXIT_STATE["installed"] = True
+    _EXIT_STATE["logs_dir"] = target_dir
+    _EXIT_STATE["logged"] = False
+    _EXIT_STATE["reason"] = "normal"
+
+    atexit.register(lambda: _record_exit_once(logs_dir=target_dir))
+
+    sig_names = ["SIGINT", "SIGTERM"]
+    if hasattr(signal, "SIGBREAK"):
+        sig_names.append("SIGBREAK")
+
+    for sname in sig_names:
+        sig = getattr(signal, sname, None)
+        if sig is None:
+            continue
+        try:
+            prev = signal.getsignal(sig)
+            _EXIT_STATE["orig_handlers"][sig] = prev
+
+            def _make_handler(_sig, _sname, _prev):
+                def _handler(signum, frame):
+                    _record_exit_once(reason=f"signal:{_sname}", logs_dir=target_dir)
+                    if callable(_prev):
+                        _prev(signum, frame)
+                        return
+                    if _prev == signal.SIG_DFL:
+                        signal.signal(_sig, signal.SIG_DFL)
+                        os.kill(os.getpid(), _sig)
+                return _handler
+
+            signal.signal(sig, _make_handler(sig, sname, prev))
+        except (ValueError, OSError):
+            pass
+
+
+if sys.platform == "win32":
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if _is_windowless_process():
+        install_crash_blackbox(LOGS_DIR, redirect_stderr=True, enable_fault=True)
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        if sys.stderr is not None and not _is_windowless_process():
+            sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
 
 _LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 LOCAL_HOSTS = {"127.0.0.1", "::1", "localhost", "::ffff:127.0.0.1"}
@@ -7743,6 +7923,8 @@ def main():
             srv.shutdown()
             srv.server_close()
 
+    install_crash_blackbox(LOGS_DIR, redirect_stderr=_is_windowless_process(), enable_fault=True)
+    install_exit_hooks(LOGS_DIR)
     srv.gpu.start()
     srv.mesh.start()
     LOG.write_line(

@@ -17,6 +17,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unicodedata
@@ -48,6 +49,25 @@ _RE_ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]|\x1b\]8;;.*?\x1b\\")
 
 g_child_procs = []
 g_engine_tailer = None
+
+_gateway_ops_lock = threading.Lock()
+_gateway_manual_stop = threading.Event()
+_gateway_shutting_down = threading.Event()
+_failed_sync_commits = set()
+
+WATCHDOG_POLL_S = 15.0
+WATCHDOG_PROBE_TIMEOUT_S = 3.0
+WATCHDOG_FAIL_THRESHOLD = 2
+WATCHDOG_WINDOW_S = 600.0
+WATCHDOG_MAX_RESTARTS = 3
+WATCHDOG_HEALTHY_RESET_S = 600.0
+
+AUTOSYNC_POLL_S = 60.0
+AUTOSYNC_IDLE_CONFIRM_S = 15.0
+AUTOSYNC_NET_BACKOFF_S = 300.0
+AUTOSYNC_HEALTH_WAIT_S = 15.0
+AUTOSYNC_CMD_TIMEOUT_S = 30.0
+_AUTOSYNC_CORE_PY = ("gateway.py", "launcher.py", "cluster_mesh.py", "dashboard.py", "stop_services.py")
 
 
 def _ansi_supported():
@@ -1256,6 +1276,10 @@ class StrataTrayManager:
     def _restart_gateway_worker(self):
         if not self._restart_lock.acquire(blocking=False):
             return
+        if not _gateway_ops_lock.acquire(blocking=False):
+            self._restart_lock.release()
+            self._notify(f"当前正在执行网关维护或自动跟版，请稍候重试重启 :{self.gw_port}。")
+            return
         self._restarting = True
         self.status_text = f"正在重启 {self.gw_port} 网关..."
         self._refresh_menu()
@@ -1276,6 +1300,7 @@ class StrataTrayManager:
             self._notify(f"重启网关 :{self.gw_port} 失败：{e}")
         finally:
             self._restarting = False
+            _gateway_ops_lock.release()
             self._restart_lock.release()
 
     def restart_gateway_async(self):
@@ -1314,6 +1339,10 @@ class StrataTrayManager:
 
     def _update_gateway_worker(self):
         if not self._update_lock.acquire(blocking=False):
+            return
+        if not _gateway_ops_lock.acquire(blocking=False):
+            self._update_lock.release()
+            self._notify("当前正在执行网关维护或自动跟版，请稍候再点更新。")
             return
         self._updating = True
         self.update_state = "running"
@@ -1420,6 +1449,7 @@ class StrataTrayManager:
             self._notify(f"一键更新失败：{e}")
         finally:
             self._updating = False
+            _gateway_ops_lock.release()
             self._probe_status(check_update=False)
             self._refresh_menu()
             self._update_lock.release()
@@ -1662,6 +1692,8 @@ class StrataTrayManager:
                     self._refresh_menu()
 
         def stop_and_exit(_i, _it):
+            _gateway_manual_stop.set()
+            _gateway_shutting_down.set()
             self._stop_event.set()
             if g_engine_tailer is not None:
                 g_engine_tailer.stop(timeout=0.5)
@@ -2014,25 +2046,553 @@ def print_banner(node_cfg, hw, tray_msg, theme_mode=None, force_preview=False):
         log_stage("托盘", tray_msg, "info", mode)
 
 
+def resolve_windowless_python(executable=None):
+    """基于 sys.executable 同级目录动态定位 pythonw.exe，缺失时回退原 executable。"""
+    exe = executable or sys.executable
+    if os.name == "nt" and exe:
+        py_dir = os.path.dirname(os.path.abspath(exe))
+        cand = os.path.join(py_dir, "pythonw.exe")
+        if os.path.isfile(cand):
+            return cand
+    return exe
+
+
+def _log_launcher_event(port, msg, logs_dir=None):
+    """写入当日 {port}_gateway_YYYYMMDD.log（UTF-8 即时 flush）。"""
+    target_dir = logs_dir or LOGS_DIR
+    try:
+        os.makedirs(target_dir, exist_ok=True)
+        day = time.strftime("%Y%m%d")
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        path = os.path.join(target_dir, f"{int(port)}_gateway_{day}.log")
+        with open(path, "a", encoding="utf-8", errors="replace") as fp:
+            fp.write(f"[{ts}] {msg}\n")
+            fp.flush()
+    except Exception:
+        pass
+
+
+def spawn_gateway_windowless(node_cfg, base_dir=BASE_DIR, python_exe=None, popen_fn=None):
+    """跨机通用无窗拉起 :8081 网关（绝不触碰 :8083 推理引擎）。"""
+    net = (node_cfg or {}).get("network") or {}
+    port = int(net.get("listen_port", 8081))
+    target = int(net.get("backend_port", 8083))
+    host = str(net.get("listen_host", "0.0.0.0"))
+    py_exe = python_exe or resolve_windowless_python(sys.executable)
+    gw_py = os.path.join(base_dir, "gateway.py")
+    gw_env = dict(os.environ)
+    active_pid = str((node_cfg or {}).get("_active_profile_id") or "").strip()
+    if active_pid:
+        gw_env["STRATA_ACTIVE_PROFILE"] = active_pid
+    kw = {
+        "cwd": base_dir,
+        "env": gw_env,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if os.name == "nt":
+        # 不混用 DETACHED_PROCESS 与 CREATE_NO_WINDOW
+        kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        kw["start_new_session"] = True
+    launcher_fn = popen_fn or subprocess.Popen
+    return launcher_fn(
+        [py_exe, gw_py, "--host", host, "--listen", str(port), "--target", str(target)],
+        **kw,
+    )
+
+
+def _probe_gateway_health_200(port, timeout=WATCHDOG_PROBE_TIMEOUT_S):
+    try:
+        with _LOCAL_OPENER.open(f"http://127.0.0.1:{int(port)}/health", timeout=timeout) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+def _run_git_cmd(args, base_dir=BASE_DIR, timeout_s=AUTOSYNC_CMD_TIMEOUT_S):
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    kw = {
+        "cwd": base_dir,
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": timeout_s,
+        "env": env,
+    }
+    if os.name == "nt":
+        kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    return subprocess.run(["git", *args], **kw)
+
+
+def _is_non_ff_error(text):
+    low = str(text or "").lower()
+    return any(tok in low for tok in (
+        "not possible to fast-forward",
+        "divergent branches",
+        "non-fast-forward",
+        "would be overwritten",
+        "aborting",
+        "cannot fast-forward",
+    ))
+
+
+def _read_autosync_gate(base_dir=BASE_DIR):
+    """读取本机 config/node.local.json 的 (auto_sync, node_role)，缺省安全关闭。"""
+    local_path = os.path.join(base_dir, "config", "node.local.json")
+    try:
+        if not os.path.isfile(local_path):
+            return False, "follower"
+        with open(local_path, "r", encoding="utf-8-sig") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return False, "follower"
+        auto_sync = data.get("auto_sync") is True
+        role = str(data.get("node_role") or "follower").strip().lower()
+        return auto_sync, role
+    except Exception:
+        return False, "follower"
+
+
+def _select_autosync_peer(mesh_data, local_disk_ver, failed_commits):
+    """从 /api/cluster/mesh 快照筛选严格更新且洁净的在线 maintainer 节点。"""
+    local_tup = cm.parse_version_tuple(local_disk_ver)
+    if local_tup is None or not isinstance(mesh_data, dict):
+        return None
+    best = None
+    best_tup = local_tup
+    for peer in mesh_data.get("peers") or []:
+        if not isinstance(peer, dict):
+            continue
+        if not peer.get("online"):
+            continue
+        if str(peer.get("node_role") or "").strip().lower() != "maintainer":
+            continue
+        if peer.get("git_dirty") is not False:
+            continue
+        commit = str(peer.get("git_commit") or "").strip()
+        if not commit or commit in ("-", "unknown") or commit in failed_commits:
+            continue
+        p_ver = str(peer.get("version") or "").strip()
+        p_tup = cm.parse_version_tuple(p_ver)
+        if p_tup is None or p_tup <= best_tup:
+            continue
+        best_tup = p_tup
+        best = {
+            "node_id": str(peer.get("node_id") or ""),
+            "version": p_ver,
+            "git_commit": commit,
+        }
+    return best
+
+
+def _mesh_local_is_idle(mesh_data):
+    loc = mesh_data.get("local") if isinstance(mesh_data, dict) else None
+    if not isinstance(loc, dict):
+        return False
+    return (loc.get("is_idle") is True) and (int(loc.get("queue_length") or 0) == 0)
+
+
+def _verify_synced_repo(base_dir, old_head, new_head, run_cmd_fn=None):
+    """对拉取后的代码执行临时目录 py_compile 与 check_config.py 校验。"""
+    targets = list(_AUTOSYNC_CORE_PY)
+    env = os.environ.copy()
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    kw_base = {
+        "cwd": base_dir,
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": AUTOSYNC_CMD_TIMEOUT_S,
+        "env": env,
+    }
+    if os.name == "nt":
+        kw_base["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+    def _exec(cmd, extra_env=None, timeout_s=AUTOSYNC_CMD_TIMEOUT_S):
+        if run_cmd_fn is not None:
+            return run_cmd_fn(cmd, extra_env=extra_env, timeout_s=timeout_s)
+        kw = dict(kw_base)
+        kw["timeout"] = timeout_s
+        if extra_env:
+            e = dict(env)
+            e.update(extra_env)
+            kw["env"] = e
+        return subprocess.run(cmd, **kw)
+
+    dr = _exec(["git", "diff", "--name-only", old_head, new_head], timeout_s=10.0)
+    changed_files = []
+    if dr.returncode == 0:
+        for line in (dr.stdout or "").splitlines():
+            rel = line.strip().replace("\\", "/")
+            if rel:
+                changed_files.append(rel)
+                if rel.endswith(".py") and rel not in targets:
+                    targets.append(rel)
+
+    base_abs = os.path.abspath(base_dir)
+    py_files = []
+    for rel in targets:
+        fp = os.path.abspath(os.path.join(base_dir, rel))
+        if (fp == base_abs or fp.startswith(base_abs + os.sep)) and os.path.isfile(fp):
+            py_files.append(fp)
+
+    with tempfile.TemporaryDirectory(prefix="strata_sync_pyc_") as pyc_dir:
+        if py_files:
+            cr_py = _exec(
+                [sys.executable, "-B", "-m", "py_compile", *py_files],
+                extra_env={"PYTHONPYCACHEPREFIX": pyc_dir},
+                timeout_s=AUTOSYNC_CMD_TIMEOUT_S,
+            )
+            if cr_py.returncode != 0:
+                detail = (cr_py.stderr or cr_py.stdout or "").strip()[:240]
+                return False, changed_files, f"py_compile failed: {detail or cr_py.returncode}"
+
+    chk_py = os.path.join(base_dir, "tools", "check_config.py")
+    if os.path.isfile(chk_py):
+        cr = _exec([sys.executable, "-B", chk_py], timeout_s=20.0)
+        if cr.returncode != 0:
+            detail = (cr.stderr or cr.stdout or "").strip()[:240]
+            return False, changed_files, f"check_config exit={cr.returncode}: {detail}"
+        try:
+            summary = json.loads((cr.stdout or "").strip())
+            errs = summary.get("errors") or []
+            if errs:
+                return False, changed_files, f"check_config errors={errs}"
+        except Exception as exc:
+            return False, changed_files, f"check_config invalid json: {exc}"
+    return True, changed_files, ""
+
+
+def _gateway_watchdog_tick(
+    state,
+    node_cfg,
+    ops_lock=None,
+    is_manual_stop=None,
+    is_shutting_down=None,
+    is_switching=None,
+    probe_health_fn=None,
+    port_open_fn=None,
+    start_fn=None,
+    log_fn=None,
+    now_fn=None,
+    fail_threshold=WATCHDOG_FAIL_THRESHOLD,
+    window_s=WATCHDOG_WINDOW_S,
+    max_restarts=WATCHDOG_MAX_RESTARTS,
+    healthy_reset_s=WATCHDOG_HEALTHY_RESET_S,
+):
+    """执行单次 :8081 看门狗巡检（便于离线单测驱动，绝不触碰 :8083）。"""
+    lock = ops_lock if ops_lock is not None else _gateway_ops_lock
+    now = now_fn() if now_fn is not None else time.monotonic()
+    gw_port = int(((node_cfg or {}).get("network") or {}).get("listen_port", 8081))
+    _log = log_fn or (lambda m: _log_launcher_event(gw_port, m))
+    _probe = probe_health_fn or (lambda p: _probe_gateway_health_200(p, timeout=WATCHDOG_PROBE_TIMEOUT_S))
+    _port_open = port_open_fn or is_port_open
+    _start = start_fn or spawn_gateway_windowless
+    _manual = is_manual_stop or _gateway_manual_stop.is_set
+    _shutting = is_shutting_down or _gateway_shutting_down.is_set
+    _switching = is_switching or (lambda: False)
+
+    if _manual() or _shutting() or _switching():
+        state["consecutive_failures"] = 0
+        state["healthy_since"] = None
+        return "skipped_state"
+    if lock.locked():
+        state["consecutive_failures"] = 0
+        return "skipped_locked"
+
+    if _probe(gw_port):
+        state["consecutive_failures"] = 0
+        if state["healthy_since"] is None:
+            state["healthy_since"] = now
+        elif (now - state["healthy_since"]) >= healthy_reset_s:
+            if state["restart_timestamps"] or state["circuit_open"]:
+                state["restart_timestamps"].clear()
+                state["circuit_open"] = False
+                _log(f"[WATCHDOG] :{gw_port} healthy continuously for {int(healthy_reset_s)}s; counter reset")
+        return "healthy"
+
+    state["healthy_since"] = None
+    state["consecutive_failures"] += 1
+    if state["consecutive_failures"] < fail_threshold:
+        return "fail_pending"
+
+    if _manual() or _shutting() or _switching() or lock.locked():
+        state["consecutive_failures"] = 0
+        return "skipped_state_or_lock"
+    if _port_open(gw_port):
+        _log(f"[WATCHDOG] /health failed x{state['consecutive_failures']} but :{gw_port} is still listening; skip restart")
+        return "port_occupied"
+
+    cutoff = now - window_s
+    state["restart_timestamps"] = [t for t in state["restart_timestamps"] if t > cutoff]
+    if state["circuit_open"] or len(state["restart_timestamps"]) >= max_restarts:
+        if not state["circuit_open"]:
+            state["circuit_open"] = True
+            _log(f"[WATCHDOG] circuit-breaker tripped ({len(state['restart_timestamps'])} restarts in {int(window_s)}s)")
+        return "circuit_open"
+
+    if not lock.acquire(blocking=False):
+        state["consecutive_failures"] = 0
+        return "skipped_locked"
+    try:
+        if _manual() or _shutting() or _switching() or _port_open(gw_port):
+            state["consecutive_failures"] = 0
+            return "aborted_in_lock"
+        _start(node_cfg)
+        state["restart_timestamps"].append(now)
+        state["consecutive_failures"] = 0
+        _log(f"[WATCHDOG] auto-restarted :{gw_port} ({len(state['restart_timestamps'])}/{max_restarts} in {int(window_s)}s)")
+        return "restarted"
+    except Exception as exc:
+        _log(f"[WATCHDOG] auto-restart :{gw_port} failed: {exc}")
+        return "restart_error"
+    finally:
+        lock.release()
+
+
+def _gateway_watchdog_loop(
+    node_cfg,
+    stop_event,
+    is_switching=None,
+    poll_interval_s=WATCHDOG_POLL_S,
+):
+    state = {
+        "consecutive_failures": 0,
+        "restart_timestamps": [],
+        "healthy_since": None,
+        "circuit_open": False,
+    }
+    while not stop_event.is_set():
+        stop_event.wait(poll_interval_s)
+        if stop_event.is_set():
+            break
+        _gateway_watchdog_tick(
+            state,
+            node_cfg,
+            is_switching=is_switching,
+        )
+
+
+def _lan_autosync_tick(
+    state,
+    node_cfg,
+    base_dir=BASE_DIR,
+    ops_lock=None,
+    failed_commits=None,
+    stop_event=None,
+    read_gate_fn=None,
+    read_version_fn=None,
+    probe_mesh_fn=None,
+    probe_health_fn=None,
+    is_manual_stop=None,
+    is_shutting_down=None,
+    is_switching=None,
+    git_fn=None,
+    verify_fn=None,
+    kill_port_fn=None,
+    port_open_fn=None,
+    start_fn=None,
+    log_fn=None,
+    wait_fn=None,
+    now_fn=None,
+    idle_confirm_s=AUTOSYNC_IDLE_CONFIRM_S,
+    net_backoff_s=AUTOSYNC_NET_BACKOFF_S,
+    health_wait_s=AUTOSYNC_HEALTH_WAIT_S,
+):
+    """执行单次纯局域网 Mesh 自适应跟版检查（仅在需要时触发 Git 与受锁重启）。"""
+    lock = ops_lock if ops_lock is not None else _gateway_ops_lock
+    blacklist = failed_commits if failed_commits is not None else _failed_sync_commits
+    now = now_fn() if now_fn is not None else time.monotonic()
+    gw_port = int(((node_cfg or {}).get("network") or {}).get("listen_port", 8081))
+    _log = log_fn or (lambda m: _log_launcher_event(gw_port, m))
+    _gate = read_gate_fn or (lambda: _read_autosync_gate(base_dir))
+    _ver = read_version_fn or (lambda: cm.read_version(base_dir))
+    _mesh = probe_mesh_fn or (lambda p: probe_json(f"http://127.0.0.1:{int(p)}/api/cluster/mesh", timeout=2.0))
+    _health = probe_health_fn or (lambda p: _probe_gateway_health_200(p, timeout=1.5))
+    _manual = is_manual_stop or _gateway_manual_stop.is_set
+    _shutting = is_shutting_down or _gateway_shutting_down.is_set
+    _switching = is_switching or (lambda: False)
+    _git = git_fn or (lambda args, timeout_s=AUTOSYNC_CMD_TIMEOUT_S: _run_git_cmd(args, base_dir=base_dir, timeout_s=timeout_s))
+    _verify = verify_fn or (lambda old_h, new_h: _verify_synced_repo(base_dir, old_h, new_h))
+    _port_open = port_open_fn or is_port_open
+    _start = start_fn or spawn_gateway_windowless
+    _wait = wait_fn or (stop_event.wait if stop_event is not None else time.sleep)
+
+    if kill_port_fn is None:
+        def _kill_gw(p):
+            import stop_services
+            stop_services.kill_port(p)
+        _kill = _kill_gw
+    else:
+        _kill = kill_port_fn
+
+    if now < float(state.get("backoff_until") or 0.0):
+        return "backoff"
+    if _manual() or _shutting() or _switching() or lock.locked():
+        return "skipped_state_or_lock"
+
+    auto_sync, role = _gate()
+    if (auto_sync is not True) or (str(role or "").strip().lower() == "maintainer"):
+        return "disabled"
+
+    ok_m, mesh_d = _mesh(gw_port)
+    if not ok_m or not isinstance(mesh_d, dict):
+        return "mesh_unavailable"
+
+    local_ver = _ver()
+    target = _select_autosync_peer(mesh_d, local_ver, blacklist)
+    if target is None:
+        return "no_update"
+
+    if not _mesh_local_is_idle(mesh_d):
+        return "busy_defer"
+
+    # 二次确认空闲，绝不打断正在生成的对话
+    _wait(idle_confirm_s)
+    if stop_event is not None and stop_event.is_set():
+        return "stopped"
+    if _manual() or _shutting() or _switching() or lock.locked():
+        return "skipped_state_or_lock"
+
+    ok_m2, mesh_d2 = _mesh(gw_port)
+    if not ok_m2 or not isinstance(mesh_d2, dict):
+        return "mesh_unavailable"
+    target2 = _select_autosync_peer(mesh_d2, _ver(), blacklist)
+    if target2 is None:
+        return "no_update"
+    if not _mesh_local_is_idle(mesh_d2):
+        return "busy_defer"
+
+    if not lock.acquire(blocking=False):
+        return "skipped_locked"
+    try:
+        if _manual() or _shutting() or _switching():
+            return "skipped_state"
+
+        peer_ver = target2["version"]
+        peer_commit = target2["git_commit"]
+
+        st = _git(["status", "--short"], timeout_s=10.0)
+        if st.returncode != 0:
+            _log(f"[AUTO-SYNC] git status failed; skipped v{peer_ver} ({peer_commit})")
+            return "git_status_error"
+        if (st.stdout or "").strip():
+            _log(f"[AUTO-SYNC] local workspace dirty; skipped v{peer_ver} ({peer_commit})")
+            return "local_dirty"
+
+        hr = _git(["rev-parse", "HEAD"], timeout_s=10.0)
+        old_head = (hr.stdout or "").strip() if hr.returncode == 0 else ""
+        if not old_head:
+            _log("[AUTO-SYNC] failed to read HEAD; aborted")
+            return "head_error"
+
+        try:
+            ft = _git(["fetch", "origin"], timeout_s=AUTOSYNC_CMD_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            state["backoff_until"] = now + net_backoff_s
+            _log(f"[AUTO-SYNC] git fetch origin timed out; backoff {int(net_backoff_s)}s")
+            return "network_backoff"
+        if ft.returncode != 0:
+            state["backoff_until"] = now + net_backoff_s
+            err = (ft.stderr or ft.stdout or "").strip()[:180]
+            _log(f"[AUTO-SYNC] git fetch origin failed ({err}); backoff {int(net_backoff_s)}s")
+            return "network_backoff"
+
+        try:
+            pl = _git(["pull", "--ff-only", "origin", "main"], timeout_s=AUTOSYNC_CMD_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            state["backoff_until"] = now + net_backoff_s
+            _log(f"[AUTO-SYNC] git pull timed out; backoff {int(net_backoff_s)}s")
+            return "network_backoff"
+        if pl.returncode != 0:
+            detail = (pl.stderr or pl.stdout or "").strip()[:220]
+            if _is_non_ff_error(detail):
+                blacklist.add(peer_commit)
+                _log(f"[AUTO-SYNC] non-fast-forward pull failed; skipped v{peer_ver} ({peer_commit}): {detail}")
+                return "non_ff_skipped"
+            state["backoff_until"] = now + net_backoff_s
+            _log(f"[AUTO-SYNC] git pull failed ({detail}); backoff {int(net_backoff_s)}s")
+            return "network_backoff"
+
+        nr = _git(["rev-parse", "HEAD"], timeout_s=10.0)
+        new_head = (nr.stdout or "").strip() if nr.returncode == 0 else ""
+        if not new_head or new_head == old_head:
+            state["backoff_until"] = now + net_backoff_s
+            _log(f"[AUTO-SYNC] origin/main still at {old_head[:7]} (peer v{peer_ver} not on remote); backoff {int(net_backoff_s)}s")
+            return "remote_not_ready"
+
+        try:
+            ok_v, changed_files, v_err = _verify(old_head, new_head)
+        except Exception as exc:
+            ok_v, changed_files, v_err = False, [], f"{type(exc).__name__}: {exc}"
+
+        if not ok_v:
+            _git(["reset", "--hard", old_head], timeout_s=15.0)
+            blacklist.add(peer_commit)
+            _log(f"[AUTO-SYNC] rolled back to {old_head[:7]} (verify failed for v{peer_ver} {peer_commit}): {v_err}")
+            return "rolled_back_verify"
+
+        def _restart_and_wait_200():
+            _kill(gw_port)
+            close_deadline = time.monotonic() + 5.0
+            while _port_open(gw_port) and time.monotonic() < close_deadline:
+                time.sleep(0.1)
+            _start(node_cfg)
+            deadline = time.monotonic() + health_wait_s
+            while time.monotonic() < deadline:
+                if _health(gw_port):
+                    return True
+                time.sleep(0.25)
+            return False
+
+        if not _restart_and_wait_200():
+            _kill(gw_port)
+            close_deadline = time.monotonic() + 3.0
+            while _port_open(gw_port) and time.monotonic() < close_deadline:
+                time.sleep(0.1)
+            _git(["reset", "--hard", old_head], timeout_s=15.0)
+            try:
+                _start(node_cfg)
+            except Exception as exc:
+                _log(f"[AUTO-SYNC] rollback restart failed: {exc}")
+            blacklist.add(peer_commit)
+            _log(f"[AUTO-SYNC] rolled back to {old_head[:7]} (healthcheck failed for v{peer_ver} {peer_commit})")
+            return "rolled_back_health"
+
+        new_ver = _ver() or peer_ver
+        note = "（:8081 已生效，launcher.py 将在下次重启时接班）" if "launcher.py" in changed_files else ""
+        _log(f"[AUTO-SYNC] synced to v{new_ver} ({new_head[:7]}){note}")
+        return "synced"
+    finally:
+        lock.release()
+
+
+def _lan_autosync_loop(node_cfg, stop_event, is_switching=None, poll_interval_s=AUTOSYNC_POLL_S):
+    state = {"backoff_until": 0.0}
+    while not stop_event.is_set():
+        stop_event.wait(poll_interval_s)
+        if stop_event.is_set():
+            break
+        _lan_autosync_tick(state, node_cfg, stop_event=stop_event, is_switching=is_switching)
+
+
 def start_gateway(node_cfg, theme_mode=None):
     net = node_cfg.get("network") or {}
     port = int(net.get("listen_port", 8081))
     target = int(net.get("backend_port", 8083))
-    host = str(net.get("listen_host", "0.0.0.0"))
     if is_port_open(port):
         ok, _ = probe_json(f"http://127.0.0.1:{port}/health", timeout=0.8)
         log_stage("网关", f":{port} {'已在运行中，直接挂载' if ok else '端口已被占用'}", "ok" if ok else "warn", theme_mode)
         return None
     log_stage("网关", f"正在启动统一网关 :{port} → :{target} ...", "info", theme_mode)
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    gw_env = dict(os.environ)
-    active_pid = str(node_cfg.get("_active_profile_id") or "").strip()
-    if active_pid:
-        gw_env["STRATA_ACTIVE_PROFILE"] = active_pid
-    proc = subprocess.Popen(
-        [sys.executable, GATEWAY_PY, "--host", host, "--listen", str(port), "--target", str(target)],
-        cwd=BASE_DIR, env=gw_env, creationflags=flags,
-    )
+    proc = spawn_gateway_windowless(node_cfg, base_dir=BASE_DIR)
     g_child_procs.append(proc)
     for _ in range(45):
         if is_port_open(port):
@@ -2232,6 +2792,7 @@ def main():
             webbrowser.open(f"http://127.0.0.1:{int((node_cfg.get('network') or {}).get('listen_port', 8081))}/dashboard")
 
     render_ready_summary(node_cfg, tray_msg, theme_mode=theme_mode)
+    bg_stop = threading.Event()
     global g_engine_tailer
     if not args.tray_only:
         eng_cfg = node_cfg.get("engine") or {}
@@ -2242,10 +2803,27 @@ def main():
         )
         g_engine_tailer.enable_passthrough(jump_to_eof=True)
         g_engine_tailer.start()
+        _is_sw = lambda: bool(tray._switching or tray.engine_state == "switching")
+        threading.Thread(
+            target=_gateway_watchdog_loop,
+            args=(node_cfg, bg_stop),
+            kwargs={"is_switching": _is_sw},
+            daemon=True,
+            name="gw-watchdog",
+        ).start()
+        threading.Thread(
+            target=_lan_autosync_loop,
+            args=(node_cfg, bg_stop),
+            kwargs={"is_switching": _is_sw},
+            daemon=True,
+            name="lan-autosync",
+        ).start()
     try:
         while True:
             time.sleep(1.0)
     except KeyboardInterrupt:
+        _gateway_shutting_down.set()
+        bg_stop.set()
         log_stage("提示", "收到退出信号，正在停止全部服务...", "warn", theme_mode)
         if g_engine_tailer is not None:
             g_engine_tailer.stop(timeout=0.5)

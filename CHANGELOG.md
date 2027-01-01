@@ -23,3 +23,4 @@
 2027-01-01 v1.3.7 - feat(gateway,profiles): 新增网关静态规则注入与自动去重、Mistral5 专属中文思考锁定及采样收紧
 2027-01-01 v1.3.8 - feat(mesh,gateway): 支持 peer.alias_map 精确一对一跨机别名改写及透传 anthropic-version/anthropic-beta 请求头
 2027-01-01 v1.3.9 - feat(profiles): 为 mistral5 与 muse_glimmer 静态注入 [中文自然表达规范]，优化中文表达去机翻与 AI 说教味
+2027-01-01 v1.3.10 - feat(gateway,launcher): 新增网关崩溃黑匣子（5MB轮转/faulthandler/异常与退出留痕）、带锁 :8081 看门狗与纯局域网 Mesh 自适应跟版

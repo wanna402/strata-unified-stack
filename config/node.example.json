@@ -3,6 +3,7 @@
   "node_id": "node-primary",
   "display_name": "Primary Node",
   "node_role": "follower",
+  "auto_sync": false,
   "network": {
     "listen_host": "0.0.0.0",
     "listen_port": 8081,
