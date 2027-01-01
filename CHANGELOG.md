@@ -22,3 +22,4 @@
 2026-12-31 v1.3.6 - fix(gateway): complete native responses delta and timing fallbacks
 2027-01-01 v1.3.7 - feat(gateway,profiles): 新增网关静态规则注入与自动去重、Mistral5 专属中文思考锁定及采样收紧
 2027-01-01 v1.3.8 - feat(mesh,gateway): 支持 peer.alias_map 精确一对一跨机别名改写及透传 anthropic-version/anthropic-beta 请求头
+2027-01-01 v1.3.9 - feat(profiles): 为 mistral5 与 muse_glimmer 静态注入 [中文自然表达规范]，优化中文表达去机翻与 AI 说教味
