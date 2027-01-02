@@ -65,3 +65,4 @@ bak-*
 *.sqlite
 *.sqlite3
 *.tmp
+reports/
