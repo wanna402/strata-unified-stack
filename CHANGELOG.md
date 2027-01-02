@@ -25,3 +25,4 @@
 2027-01-01 v1.3.9 - feat(profiles): 为 mistral5 与 muse_glimmer 静态注入 [中文自然表达规范]，优化中文表达去机翻与 AI 说教味
 2027-01-01 v1.3.10 - feat(gateway,launcher): 新增网关崩溃黑匣子（5MB轮转/faulthandler/异常与退出留痕）、带锁 :8081 看门狗与纯局域网 Mesh 自适应跟版
 2027-01-01 v1.3.11 - fix(gateway,profiles): Mistral5 裸奔 ToolName[ARGS]{...} 兜底恢复（流式/非流式双协议）与工具调用前防过渡口白规则
+2027-01-02 v1.3.12 - feat(profiles): 中文强势档/偏弱档两档静态输出风格分级注入——一档 zh_lite 轻锁覆盖 qwen4/qwen3_8/deepseek_v4/glm/muse_glimmer，二档 zh_hard 硬锁覆盖 mistral5/llama4/gemma4；mistral5 原 [语言锁定] 升级为硬锁并继承去重标记，[中文自然表达规范] 与 [工具调用纪律] 原样保留
