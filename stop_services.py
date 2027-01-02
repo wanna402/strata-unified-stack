@@ -47,6 +47,223 @@ def _engine_pid_file(runtime_dir=None):
     return os.path.join(runtime_dir or os.path.join(BASE_DIR, "runtime"), "engine.pid")
 
 
+def launcher_pid_file(runtime_dir=None):
+    return os.path.join(runtime_dir or os.path.join(BASE_DIR, "runtime"), "launcher.pid")
+
+
+def launcher_stop_file(runtime_dir=None):
+    return os.path.join(runtime_dir or os.path.join(BASE_DIR, "runtime"), "launcher.stop")
+
+
+def read_launcher_pid(runtime_dir=None):
+    path = launcher_pid_file(runtime_dir)
+    if not os.path.isfile(path):
+        return None
+    try:
+        import json
+        with open(path, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        if isinstance(d, dict) and int(d.get("pid") or 0) > 0:
+            return d
+    except Exception:
+        pass
+    return None
+
+
+def write_launcher_pid(pid, runtime_dir=None):
+    p = int(pid or 0)
+    if p <= 0:
+        return
+    import json
+    path = launcher_pid_file(runtime_dir)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    payload = {
+        "pid": p,
+        "created_at": _process_create_time(p),
+        "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    tmp = f"{path}.tmp.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+
+
+def clear_launcher_pid(expected_pid=None, runtime_dir=None):
+    path = launcher_pid_file(runtime_dir)
+    if not os.path.isfile(path):
+        return
+    if expected_pid is not None:
+        rec = read_launcher_pid(runtime_dir)
+        if rec and int(rec.get("pid") or 0) != int(expected_pid):
+            return
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def _pid_alive(pid):
+    p = int(pid or 0)
+    if p <= 0:
+        return False
+    try:
+        import psutil
+        if not psutil.pid_exists(p):
+            return False
+        try:
+            return psutil.Process(p).status() != psutil.STATUS_ZOMBIE
+        except Exception:
+            return True
+    except ImportError:
+        pass
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            k32.OpenProcess.restype = wintypes.HANDLE
+            k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            k32.GetExitCodeProcess.restype = wintypes.BOOL
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            h = k32.OpenProcess(0x1000, False, p)
+            if not h:
+                return False
+            code = wintypes.DWORD()
+            ok = k32.GetExitCodeProcess(h, ctypes.byref(code))
+            k32.CloseHandle(h)
+            return bool(ok and code.value == 259)
+        except Exception:
+            return False
+    try:
+        os.kill(p, 0)
+        return True
+    except OSError:
+        return False
+
+
+def find_launcher_pids(base_dir=None, runtime_dir=None):
+    """枚举同目录 launcher.py 进程（排除自身），用于停服时先优雅关闭托盘再兜底强杀。"""
+    base = os.path.abspath(base_dir or BASE_DIR)
+    target = os.path.normcase(os.path.abspath(os.path.join(base, "launcher.py")))
+    pids = set()
+    try:
+        import psutil
+        for proc in psutil.process_iter(["pid", "cmdline"]):
+            try:
+                pid = int(proc.info.get("pid") or 0)
+                if pid <= 0 or pid == os.getpid():
+                    continue
+                cmdline = [str(x) for x in (proc.info.get("cmdline") or []) if x]
+                if not cmdline:
+                    continue
+                matched = False
+                for arg in cmdline:
+                    s = arg.strip().strip('"').strip("'")
+                    if os.path.basename(s.replace("\\", "/")).lower() != "launcher.py":
+                        continue
+                    norm = os.path.normcase(os.path.abspath(s))
+                    if norm == target:
+                        matched = True
+                        break
+                    if not os.path.isabs(s):
+                        try:
+                            cwd_cmd = os.path.normcase(os.path.abspath(proc.cwd()))
+                        except Exception:
+                            cwd_cmd = ""
+                        if cwd_cmd == os.path.normcase(base):
+                            matched = True
+                            break
+                if matched:
+                    pids.add(pid)
+            except Exception:
+                continue
+    except ImportError:
+        ps_cmd = (
+            "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
+            "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and $_.CommandLine.ToLower().Contains('launcher.py') } | "
+            "ForEach-Object { \"$($_.ProcessId)`t$($_.CommandLine)\" }"
+        )
+        try:
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            res = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+                capture_output=True, timeout=15, creationflags=flags,
+            )
+            out = (res.stdout or b"").decode("utf-8", errors="ignore")
+            for line in out.splitlines():
+                if "\t" in line:
+                    pid_txt, cmd = line.split("\t", 1)
+                else:
+                    parts = line.strip().split(None, 1)
+                    pid_txt, cmd = (parts[0], parts[1]) if len(parts) == 2 else ("", "")
+                if not pid_txt.strip().isdigit():
+                    continue
+                pid = int(pid_txt.strip())
+                if pid == os.getpid():
+                    continue
+                low = os.path.normcase(cmd.replace("/", "\\"))
+                if "launcher.py" in low and (os.path.normcase(base).lower() in low or low.rstrip('"').endswith("launcher.py")):
+                    pids.add(pid)
+        except Exception:
+            pass
+
+    rec = read_launcher_pid(runtime_dir)
+    if rec:
+        rp = int(rec.get("pid") or 0)
+        rec_ct = rec.get("created_at")
+        if rp > 0 and rp != os.getpid() and _pid_alive(rp):
+            stale = False
+            if rec_ct is not None:
+                cur_ct = _process_create_time(rp)
+                if cur_ct is not None and abs(cur_ct - float(rec_ct)) > 1.5:
+                    stale = True
+            if not stale:
+                pids.add(rp)
+    pids.discard(os.getpid())
+    return pids
+
+
+def signal_launchers_graceful(timeout_s=5.0, base_dir=None, runtime_dir=None):
+    """写入停服信号并等待托盘 launcher 自行 icon.stop() 退出，超时后再强杀残留。"""
+    import json
+    pids = find_launcher_pids(base_dir=base_dir, runtime_dir=runtime_dir)
+    sig_path = launcher_stop_file(runtime_dir)
+    if not pids:
+        try:
+            if os.path.isfile(sig_path):
+                os.remove(sig_path)
+        except OSError:
+            pass
+        return set()
+    print(f"[STOP] 正在优雅通知托盘启动器退出 pids={sorted(pids)}...", flush=True)
+    try:
+        os.makedirs(os.path.dirname(sig_path), exist_ok=True)
+        tmp = f"{sig_path}.tmp.{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"pids": sorted(pids), "requested_at": time.time()}, f)
+        os.replace(tmp, sig_path)
+        deadline = time.monotonic() + max(0.5, float(timeout_s))
+        while time.monotonic() < deadline:
+            alive = {p for p in pids if _pid_alive(p)}
+            if not alive:
+                break
+            time.sleep(0.2)
+        leftovers = {p for p in pids if _pid_alive(p)}
+        for pid in sorted(leftovers):
+            print(f"[STOP] 托盘启动器优雅退出超时，强制结束 PID={pid}", flush=True)
+            kill_pid_tree(pid)
+        if leftovers:
+            time.sleep(0.4)
+    finally:
+        try:
+            if os.path.isfile(sig_path):
+                os.remove(sig_path)
+        except OSError:
+            pass
+    return pids
+
+
 def _process_create_time(pid):
     try:
         import psutil
@@ -198,19 +415,26 @@ def kill_strata_exes():
         subprocess.run(["taskkill", "/F", "/IM", proc_name], capture_output=True, timeout=10, creationflags=flags)
 
 
-def stop_all():
+def stop_all(signal_launcher=True, launcher_timeout_s=5.0, runtime_dir=None):
     targets = get_stop_targets()
     gw_port = targets["listen_port"]
     eng_port = targets["backend_port"]
     sc_ports = targets["sidecar_ports"]
+    if signal_launcher:
+        try:
+            signal_launchers_graceful(timeout_s=launcher_timeout_s, runtime_dir=runtime_dir)
+        except Exception as e:
+            print(f"[STOP] 优雅通知托盘启动器失败: {e}", flush=True)
     print(f"[STOP] 正在安全停止统一网关 ({gw_port})、推理引擎 ({eng_port}) 与 {len(sc_ports)} 个侧挂服务...", flush=True)
     kill_port(gw_port)
     for name, sp in sc_ports:
         print(f"[STOP] 正在停止侧挂服务 {name} (:{sp})...", flush=True)
         kill_port(sp)
     kill_port(eng_port)
-    kill_recorded_engine_pid()
+    kill_recorded_engine_pid(runtime_dir=runtime_dir)
     kill_strata_exes()
+    if signal_launcher:
+        clear_launcher_pid(runtime_dir=runtime_dir)
     time.sleep(0.5)
     print("[STOP] 所有服务已停止。", flush=True)
 

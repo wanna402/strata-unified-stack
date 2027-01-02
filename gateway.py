@@ -1765,7 +1765,21 @@ class ConcurrencyQueue:
         with _LOCAL_OPENER.open(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8", errors="replace"))
 
-    def get_active_model_name(self):
+    def get_active_model_name(self, live_model=None):
+        if live_model:
+            m = str(live_model)
+            with self._lock:
+                self.current_model_alias = m
+            return m
+        try:
+            st = self._get_json("/v1/status", timeout=0.6)
+            if st.get("model"):
+                m = str(st["model"])
+                with self._lock:
+                    self.current_model_alias = m
+                return m
+        except Exception:
+            pass
         ab = os.path.join(RUNTIME_DIR, "active_backend.json")
         if os.path.isfile(ab):
             try:
@@ -1777,14 +1791,6 @@ class ConcurrencyQueue:
                     return m
             except Exception:
                 pass
-        try:
-            st = self._get_json("/v1/status", timeout=0.6)
-            if st.get("model"):
-                with self._lock:
-                    self.current_model_alias = st["model"]
-                return st["model"]
-        except Exception:
-            pass
         with self._lock:
             return self.current_model_alias
 
@@ -2304,7 +2310,7 @@ class ConcurrencyQueue:
             guard_t, _ = cm.calc_context_guard_thresholds(slot_ctx, pruning_cfg)
             st = {
                 "backend_online": True,
-                "model_name": self.get_active_model_name(),
+                "model_name": self.get_active_model_name(live_model=v1.get("model")),
                 "total_ctx": total_ctx,
                 "slot_ctx": slot_ctx,
                 "guard_threshold": guard_t,
@@ -5957,6 +5963,125 @@ class GatewayUpdateManager:
             )
 
 
+def _norm_identity_token(val):
+    return "".join(ch for ch in str(val or "").lower() if ch.isalnum())
+
+
+def _profile_identity_tokens(profile_item):
+    vals = []
+    if isinstance(profile_item, dict):
+        for key in ("id", "name", "local_model_id", "family"):
+            if profile_item.get(key):
+                vals.append(profile_item.get(key))
+        mdl = profile_item.get("model")
+        if isinstance(mdl, dict):
+            for key in ("id", "name", "local_model_id"):
+                if mdl.get(key):
+                    vals.append(mdl.get(key))
+    out = set()
+    for v in vals:
+        n = _norm_identity_token(v)
+        if n:
+            out.add(n)
+    return out
+
+
+def match_profile_id_from_identity(profiles, identity):
+    """按后端真实返回的模型名/family/aliases 匹配本机 profiles，返回唯一档案 id（空串表示未确认）。"""
+    if not isinstance(identity, dict) or not identity.get("online"):
+        return ""
+    norm_tokens = set()
+    for tok in identity.get("tokens") or []:
+        n = _norm_identity_token(tok)
+        if n:
+            norm_tokens.add(n)
+    fam_norm = _norm_identity_token(identity.get("family"))
+    if fam_norm:
+        norm_tokens.add(fam_norm)
+    if not norm_tokens:
+        return ""
+    scored = []
+    for p in profiles or []:
+        if not isinstance(p, dict):
+            continue
+        pid = str(p.get("id") or "")
+        if not pid:
+            continue
+        p_toks = _profile_identity_tokens(p)
+        score = 0
+        for t in norm_tokens:
+            if t in p_toks:
+                score = max(score, 110 if t == fam_norm else 100 + len(t))
+            elif fam_norm and t == fam_norm and _norm_identity_token(pid) == fam_norm:
+                score = max(score, 115)
+            elif len(t) >= 6 and any(len(pt) >= 6 and (t in pt or pt in t) for pt in p_toks):
+                score = max(score, 50 + len(t))
+        if score > 0:
+            scored.append((score, pid))
+    if not scored:
+        return ""
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    if len(scored) > 1 and scored[0][0] == scored[1][0]:
+        return ""
+    return scored[0][1]
+
+
+def _http_get_local_json(url, headers=None, timeout_s=0.6):
+    try:
+        req = urllib.request.Request(url, headers=dict(headers or {}), method="GET")
+        with _LOCAL_OPENER.open(req, timeout=timeout_s) as r:
+            if r.status == 200:
+                return json.loads(r.read().decode("utf-8", errors="replace"))
+    except Exception:
+        pass
+    return None
+
+
+def probe_backend_identity(backend_host, backend_port, backend_api_key="", timeout_s=0.6):
+    """探测真实推理引擎的模型标识（/health、/v1/status、/v1/models），作为状态单一事实源。"""
+    hdrs = {}
+    if backend_api_key:
+        hdrs["Authorization"] = f"Bearer {backend_api_key}"
+    base_url = f"http://{backend_host}:{int(backend_port)}"
+    tokens = set()
+    family = ""
+    online = False
+    for path in ("/health", "/v1/status"):
+        d = _http_get_local_json(base_url + path, hdrs, timeout_s=timeout_s)
+        if not isinstance(d, dict):
+            continue
+        online = True
+        for key in ("model", "name"):
+            val = d.get(key)
+            if isinstance(val, str) and val.strip():
+                tokens.add(val.strip())
+        fam = d.get("family")
+        if isinstance(fam, str) and fam.strip():
+            family = fam.strip()
+            tokens.add(family.strip())
+        aliases = d.get("aliases")
+        if isinstance(aliases, list):
+            for a in aliases:
+                if isinstance(a, str) and a.strip():
+                    tokens.add(a.strip())
+    d_models = _http_get_local_json(base_url + "/v1/models", hdrs, timeout_s=timeout_s)
+    if isinstance(d_models, dict):
+        online = True
+        for item in d_models.get("data") or []:
+            if not isinstance(item, dict):
+                continue
+            for key in ("id", "name"):
+                val = item.get(key)
+                if isinstance(val, str) and val.strip():
+                    tokens.add(val.strip())
+            aliases = item.get("aliases")
+            if isinstance(aliases, list):
+                for a in aliases:
+                    if isinstance(a, str) and a.strip():
+                        tokens.add(a.strip())
+    return {"online": online, "tokens": tokens, "family": family}
+
+
 class EngineSwitchManager:
     """不停网关（:8081）热切换推理引擎（:8083）管理器：互斥锁、优雅停机、调度保留、失败不崩网关。"""
 
@@ -6000,6 +6125,8 @@ class EngineSwitchManager:
 
         self._lock = threading.Lock()
         self._switch_lock = threading.Lock()
+        self._reconcile_lock = threading.Lock()
+        self._last_reconcile_ts = 0.0
         self._ready_event = threading.Event()
         self._ready_event.set()
         self._proc = None
@@ -6031,6 +6158,118 @@ class EngineSwitchManager:
             return d if isinstance(d, dict) else {}
         except Exception:
             return {}
+
+    def _fetch_backend_identity(self, timeout_s=0.6):
+        return probe_backend_identity(
+            self.backend_host, self.backend_port, self.backend_api_key, timeout_s=timeout_s,
+        )
+
+    def _engine_record_profile_id(self, profiles):
+        rec = stop_services.read_engine_pid(self.runtime_dir)
+        if not rec:
+            return ""
+        pid = int(rec.get("pid") or 0)
+        if pid <= 0 or not self._pid_alive(pid):
+            return ""
+        rec_ct = rec.get("created_at")
+        if rec_ct is not None:
+            cur_ct = stop_services._process_create_time(pid)
+            if cur_ct is not None and abs(cur_ct - float(rec_ct)) > 1.5:
+                return ""
+        cands = [
+            str(rec.get("profile_id") or "").strip().lower(),
+            str(rec.get("profile_name") or "").strip().lower(),
+        ]
+        for cand in cands:
+            if not cand:
+                continue
+            for p in profiles or []:
+                for k in ("id", "name", "local_model_id"):
+                    if str(p.get(k) or "").strip().lower() == cand:
+                        return str(p.get("id") or "")
+        return ""
+
+    def _apply_runtime_profile(self, base_cfg, target, detected_id, detected_name):
+        eff_cfg = launcher.apply_engine_profile(base_cfg, target)
+        mdl = eff_cfg.get("model") or {}
+        mdl_name = str(mdl.get("name") or mdl.get("local_model_id") or detected_name)
+        try:
+            profiles_doc = cm.load_model_profiles(self.base_dir)
+            fam_id, new_profile = cm.match_model_profile(mdl_name, profiles_doc)
+        except Exception:
+            fam_id, new_profile = "", {}
+        eff_cfg.setdefault("_meta", {})["model_family"] = fam_id
+        eff_cfg["_meta"]["capability_tags"] = list((new_profile or {}).get("capability_tags") or [])
+        eff_ctx = int(mdl.get("max_context") or 131072)
+        with self._lock:
+            self.node_cfg = copy.deepcopy(eff_cfg)
+            self.active_profile_id = detected_id
+            self.active_profile_name = detected_name
+        os.environ["STRATA_ACTIVE_PROFILE"] = detected_id
+        try:
+            launcher.write_active_backend(
+                mdl_name, eff_ctx, profile_id=detected_id, runtime_dir=self.runtime_dir,
+            )
+        except Exception:
+            pass
+        if callable(self.on_switched):
+            try:
+                self.on_switched(eff_cfg, new_profile or {}, detected_id, detected_name)
+            except Exception as exc:
+                LOG.write_line("gateway", f"[SYNC] 同步运行态配置回调异常: {exc}")
+        elif self.queue is not None and hasattr(self.queue, "reset_backend_cache"):
+            try:
+                self.queue.reset_backend_cache(model_name=mdl_name, total_ctx=eff_ctx)
+            except Exception:
+                pass
+
+    def _reconcile_active_from_runtime(self, base_cfg=None, force=False):
+        """以实际在线引擎为单一事实源校正 active_profile_id/name 与运行态配置。"""
+        if base_cfg is None:
+            base_cfg, _prof, _doc = self._load_fresh_config()
+        profiles = launcher.get_engine_profiles(base_cfg)
+        if not profiles:
+            return ""
+        now = time.monotonic()
+        if not force and self._last_reconcile_ts and (now - self._last_reconcile_ts) < 1.0:
+            return ""
+        with self._reconcile_lock:
+            if not force and self._last_reconcile_ts and (time.monotonic() - self._last_reconcile_ts) < 1.0:
+                return ""
+            ident = self._fetch_backend_identity(timeout_s=0.6)
+            self._last_reconcile_ts = time.monotonic()
+            if not isinstance(ident, dict) or not ident.get("online"):
+                return ""
+            detected = match_profile_id_from_identity(profiles, ident)
+            if not detected:
+                detected = self._engine_record_profile_id(profiles)
+            if not detected:
+                return ""
+            target = self._find_profile(base_cfg, detected)
+            if target is None:
+                return ""
+            did = str(target.get("id") or detected)
+            dname = str(target.get("name") or target.get("local_model_id") or did)
+            with self._lock:
+                cur_id = str(self.active_profile_id or "")
+                cur_name = str(self.active_profile_name or "")
+            if did.lower() != cur_id.lower() or dname != cur_name:
+                LOG.write_line(
+                    "gateway",
+                    f"[SYNC] 按实际运行引擎校正活跃档案: {cur_id or '-'}({cur_name or '-'}) -> {did}({dname})",
+                )
+                self._apply_runtime_profile(base_cfg, target, did, dname)
+            return did
+
+    def _backend_identity_matches_profile(self, base_cfg, profile_id, timeout_s=0.6):
+        if not profile_id:
+            return False
+        ident = self._fetch_backend_identity(timeout_s=timeout_s)
+        if not isinstance(ident, dict) or not ident.get("online"):
+            return False
+        profiles = launcher.get_engine_profiles(base_cfg)
+        matched = match_profile_id_from_identity(profiles, ident)
+        return bool(matched and matched.lower() == str(profile_id).lower())
 
     def _resolve_initial_active(self, node_cfg, active_profile_id="", active_profile_name=""):
         profiles = launcher.get_engine_profiles(node_cfg)
@@ -6210,6 +6449,12 @@ class EngineSwitchManager:
     def get_status_payload(self):
         base_cfg, _prof, _doc = self._load_fresh_config()
         snap = self.snapshot()
+        if snap["switch_state"] != "switching":
+            try:
+                self._reconcile_active_from_runtime(base_cfg=base_cfg, force=False)
+            except Exception:
+                pass
+            snap = self.snapshot()
         sw_st = snap["switch_state"]
         if sw_st == "switching":
             backend_online = False
@@ -6256,9 +6501,25 @@ class EngineSwitchManager:
             target_id = str(target.get("id") or "")
             target_name = str(target.get("name") or target.get("local_model_id") or target_id)
             with self._lock:
-                is_same = bool(self.active_profile_id and target_id.lower() == self.active_profile_id.lower())
                 cur_sw = self._state["switch_state"]
-            if is_same and cur_sw != "error" and self._probe_backend_online(timeout_s=0.6):
+            running_id = ""
+            if cur_sw != "switching":
+                try:
+                    running_id = self._reconcile_active_from_runtime(base_cfg=base_cfg, force=True)
+                except Exception:
+                    running_id = ""
+            with self._lock:
+                is_same = bool(
+                    target_id and running_id
+                    and target_id.lower() == running_id.lower()
+                )
+                cur_sw = self._state["switch_state"]
+            if (
+                is_same
+                and cur_sw != "error"
+                and self._backend_identity_matches_profile(base_cfg, target_id, timeout_s=0.6)
+                and self._probe_backend_online(timeout_s=0.6)
+            ):
                 self._switch_lock.release()
                 return {
                     "ok": True,
@@ -7002,7 +7263,10 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 "status": "ok", "service": "strata-gateway",
                 "node_id": srv.node_cfg.get("node_id"), "backend_up": st["backend_online"],
                 "engine_state": sw["engine_state"],
-                "model": st["model_name"], "version": vs["running_version"],
+                "model": st["model_name"],
+                "active_profile_id": sw["active_profile_id"],
+                "active_profile_name": sw["active_profile_name"],
+                "version": vs["running_version"],
                 "disk_version": vs["disk_version"], "core_sha256": vs["running_core_sha256"],
                 "disk_core_sha256": vs["disk_core_sha256"], "pending_restart": vs["pending_restart"],
             })
@@ -8476,7 +8740,18 @@ class GatewayHandler(BaseHTTPRequestHandler):
 
 
 def main():
-    node_cfg, profile, profiles_doc = cm.load_node_config(BASE_DIR)
+    base_cfg, profile, profiles_doc = cm.load_node_config(BASE_DIR)
+    net = base_cfg.get("network") or {}
+    ap = argparse.ArgumentParser(description="Strata 统一核心网关")
+    ap.add_argument("--host", default=net.get("listen_host", "0.0.0.0"))
+    ap.add_argument("--listen", type=int, default=int(net.get("listen_port", 8081)))
+    ap.add_argument("--target", type=int, default=int(net.get("backend_port", 8083)))
+    ap.add_argument("--selftest", action="store_true", help="无后端启动自检后退出")
+    args = ap.parse_args()
+    base_cfg.setdefault("network", {})["listen_host"] = args.host
+    base_cfg["network"]["listen_port"] = args.listen
+    base_cfg["network"]["backend_port"] = args.target
+
     active_pid = str(os.environ.get("STRATA_ACTIVE_PROFILE") or "").strip().lower()
     if not active_pid:
         ab_path = os.path.join(RUNTIME_DIR, "active_backend.json")
@@ -8486,27 +8761,53 @@ def main():
                     active_pid = str(json.load(f).get("profile_id") or "").strip().lower()
             except Exception:
                 pass
+    raw_profs = launcher.get_engine_profiles(base_cfg)
     resolved_pid, resolved_pname = "", ""
-    if active_pid:
-        raw_profs = launcher.get_engine_profiles(node_cfg)
+    node_cfg = copy.deepcopy(base_cfg)
+
+    def _apply_for_profile(selector_low):
+        nonlocal node_cfg, profile, resolved_pid, resolved_pname
+        sel = str(selector_low or "").strip().lower()
+        if not sel:
+            return False
         for p_item in raw_profs:
-            cand_id = str(p_item.get("id") or p_item.get("name") or "").strip().lower()
-            if cand_id == active_pid:
-                node_cfg = launcher.apply_engine_profile(node_cfg, p_item)
-                mdl = node_cfg.get("model") or {}
-                fam_id, profile = cm.match_model_profile(mdl.get("name") or mdl.get("id") or "", profiles_doc)
-                node_cfg.setdefault("_meta", {})["model_family"] = fam_id
-                node_cfg["_meta"]["capability_tags"] = list(profile.get("capability_tags") or [])
-                resolved_pid = str(p_item.get("id") or "")
-                resolved_pname = str(p_item.get("name") or p_item.get("local_model_id") or resolved_pid)
-                break
-    net = node_cfg.get("network") or {}
-    ap = argparse.ArgumentParser(description="Strata 统一核心网关")
-    ap.add_argument("--host", default=net.get("listen_host", "0.0.0.0"))
-    ap.add_argument("--listen", type=int, default=int(net.get("listen_port", 8081)))
-    ap.add_argument("--target", type=int, default=int(net.get("backend_port", 8083)))
-    ap.add_argument("--selftest", action="store_true", help="无后端启动自检后退出")
-    args = ap.parse_args()
+            cands = {
+                str(p_item.get("id") or "").strip().lower(),
+                str(p_item.get("name") or "").strip().lower(),
+                str(p_item.get("local_model_id") or "").strip().lower(),
+            }
+            if sel not in cands:
+                continue
+            node_cfg = launcher.apply_engine_profile(base_cfg, p_item)
+            mdl = node_cfg.get("model") or {}
+            fam_id, profile = cm.match_model_profile(mdl.get("name") or mdl.get("id") or "", profiles_doc)
+            node_cfg.setdefault("_meta", {})["model_family"] = fam_id
+            node_cfg["_meta"]["capability_tags"] = list(profile.get("capability_tags") or [])
+            resolved_pid = str(p_item.get("id") or "")
+            resolved_pname = str(p_item.get("name") or p_item.get("local_model_id") or resolved_pid)
+            return True
+        return False
+
+    if active_pid:
+        _apply_for_profile(active_pid)
+
+    # 启动时以真实在线引擎为最高优先级，纠正静态 env / active_backend.json 残留造成的错位
+    boot_host = str((base_cfg.get("network") or {}).get("backend_host", "127.0.0.1"))
+    boot_key = str((base_cfg.get("network") or {}).get("backend_api_key", ""))
+    boot_ident = probe_backend_identity(boot_host, args.target, boot_key, timeout_s=0.8)
+    boot_pid = match_profile_id_from_identity(raw_profs, boot_ident) if boot_ident.get("online") else ""
+    if boot_pid:
+        if boot_pid.lower() != resolved_pid.lower():
+            LOG.write_line(
+                "gateway",
+                f"[BOOT] 按实际运行引擎校正活跃档案: {resolved_pid or '-'} -> {boot_pid}",
+            )
+        _apply_for_profile(boot_pid)
+    elif not resolved_pid:
+        rec = stop_services.read_engine_pid(RUNTIME_DIR)
+        rid = str((rec or {}).get("profile_id") or "").strip().lower()
+        if rid:
+            _apply_for_profile(rid)
     node_cfg.setdefault("network", {})["listen_host"] = args.host
     node_cfg["network"]["listen_port"] = args.listen
     node_cfg["network"]["backend_port"] = args.target

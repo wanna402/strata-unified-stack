@@ -161,6 +161,192 @@ def probe_json(url, timeout=0.8):
     return False, {}
 
 
+def _norm_identity_token(val):
+    return "".join(ch for ch in str(val or "").lower() if ch.isalnum())
+
+
+def _profile_identity_tokens(profile_item):
+    vals = []
+    if isinstance(profile_item, dict):
+        for key in ("id", "name", "local_model_id", "family"):
+            if profile_item.get(key):
+                vals.append(profile_item.get(key))
+        mdl = profile_item.get("model")
+        if isinstance(mdl, dict):
+            for key in ("id", "name", "local_model_id"):
+                if mdl.get(key):
+                    vals.append(mdl.get(key))
+    out = set()
+    for v in vals:
+        n = _norm_identity_token(v)
+        if n:
+            out.add(n)
+    return out
+
+
+def probe_backend_identity(port, timeout=0.6):
+    """探测真实推理引擎模型标识（/health、/v1/status、/v1/models）。"""
+    base = f"http://127.0.0.1:{int(port)}"
+    tokens = set()
+    family = ""
+    health = {}
+    online = False
+    ok_h, d_h = probe_json(base + "/health", timeout=timeout)
+    if ok_h and isinstance(d_h, dict):
+        online = True
+        health = d_h
+        for key in ("model", "name"):
+            val = d_h.get(key)
+            if isinstance(val, str) and val.strip():
+                tokens.add(val.strip())
+        fam = d_h.get("family")
+        if isinstance(fam, str) and fam.strip():
+            family = fam.strip()
+            tokens.add(family.strip())
+        aliases = d_h.get("aliases")
+        if isinstance(aliases, list):
+            for a in aliases:
+                if isinstance(a, str) and a.strip():
+                    tokens.add(a.strip())
+    if not tokens:
+        ok_s, d_s = probe_json(base + "/v1/status", timeout=timeout)
+        if ok_s and isinstance(d_s, dict):
+            online = True
+            if not health:
+                health = d_s
+            for key in ("model", "name"):
+                val = d_s.get(key)
+                if isinstance(val, str) and val.strip():
+                    tokens.add(val.strip())
+            fam = d_s.get("family")
+            if isinstance(fam, str) and fam.strip():
+                family = fam.strip()
+                tokens.add(family.strip())
+    if not tokens:
+        ok_m, d_m = probe_json(base + "/v1/models", timeout=timeout)
+        if ok_m and isinstance(d_m, dict):
+            online = True
+            for item in d_m.get("data") or []:
+                if not isinstance(item, dict):
+                    continue
+                for key in ("id", "name"):
+                    val = item.get(key)
+                    if isinstance(val, str) and val.strip():
+                        tokens.add(val.strip())
+                aliases = item.get("aliases")
+                if isinstance(aliases, list):
+                    for a in aliases:
+                        if isinstance(a, str) and a.strip():
+                            tokens.add(a.strip())
+    return {"online": online, "tokens": tokens, "family": family, "health": health}
+
+
+def match_profile_id_from_identity(profiles, identity):
+    if not isinstance(identity, dict) or not identity.get("online"):
+        return ""
+    norm_tokens = set()
+    for tok in identity.get("tokens") or []:
+        n = _norm_identity_token(tok)
+        if n:
+            norm_tokens.add(n)
+    fam_norm = _norm_identity_token(identity.get("family"))
+    if fam_norm:
+        norm_tokens.add(fam_norm)
+    if not norm_tokens:
+        return ""
+    scored = []
+    for p in profiles or []:
+        if not isinstance(p, dict):
+            continue
+        pid = str(p.get("id") or "")
+        if not pid:
+            continue
+        p_toks = _profile_identity_tokens(p)
+        score = 0
+        for t in norm_tokens:
+            if t in p_toks:
+                score = max(score, 110 if t == fam_norm else 100 + len(t))
+            elif fam_norm and t == fam_norm and _norm_identity_token(pid) == fam_norm:
+                score = max(score, 115)
+            elif len(t) >= 6 and any(len(pt) >= 6 and (t in pt or pt in t) for pt in p_toks):
+                score = max(score, 50 + len(t))
+        if score > 0:
+            scored.append((score, pid))
+    if not scored:
+        return ""
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    if len(scored) > 1 and scored[0][0] == scored[1][0]:
+        return ""
+    return scored[0][1]
+
+
+def _read_runtime_active_hint_ids():
+    """读取 engine.pid（校验存活）与 active_backend.json 中记录的档案线索，按可信度排序。"""
+    hints = []
+    try:
+        import stop_services
+        rec = stop_services.read_engine_pid(RUNTIME_DIR)
+    except Exception:
+        rec = None
+    if isinstance(rec, dict):
+        pid = int(rec.get("pid") or 0)
+        alive = False
+        try:
+            import stop_services
+            alive = stop_services._pid_alive(pid)
+            if alive and rec.get("created_at") is not None:
+                cur_ct = stop_services._process_create_time(pid)
+                if cur_ct is not None and abs(cur_ct - float(rec["created_at"])) > 1.5:
+                    alive = False
+        except Exception:
+            alive = False
+        if alive:
+            for key in ("profile_id", "profile_name"):
+                v = str(rec.get(key) or "").strip().lower()
+                if v:
+                    hints.append(v)
+    ab = os.path.join(RUNTIME_DIR, "active_backend.json")
+    if os.path.isfile(ab):
+        try:
+            with open(ab, "r", encoding="utf-8-sig") as f:
+                d = json.load(f)
+            if isinstance(d, dict):
+                for key in ("profile_id", "model_name"):
+                    v = str(d.get(key) or "").strip().lower()
+                    if v:
+                        hints.append(v)
+        except Exception:
+            pass
+    return hints
+
+
+def _match_profile_from_hints(profiles, hints):
+    for cand in hints or []:
+        low = str(cand or "").strip().lower()
+        if not low:
+            continue
+        for p in profiles or []:
+            if not isinstance(p, dict):
+                continue
+            cands = {
+                str(p.get(k) or "").strip().lower()
+                for k in ("id", "name", "local_model_id")
+            }
+            if low in cands:
+                return str(p.get("id") or "")
+    return ""
+
+
+def resolve_runtime_active_profile_id(profiles, port, use_hints=True):
+    ident = probe_backend_identity(port, timeout=0.5)
+    matched = match_profile_id_from_identity(profiles, ident)
+    if matched:
+        return matched
+    if use_hints:
+        return _match_profile_from_hints(profiles, _read_runtime_active_hint_ids())
+    return ""
+
+
 def get_hardware_summary(control_dir=""):
     gpu_name, vram_gb, vram_used_gb = "", 0.0, 0.0
     gpu_temp_c, gpu_util = None, None
@@ -704,6 +890,16 @@ def select_engine_profile(node_cfg, selector="", interactive=True, theme_mode="a
             return None
         if ans.isdigit() and 1 <= int(ans) <= len(profiles):
             return apply_engine_profile(node_cfg, profiles[int(ans) - 1])
+    port = int((node_cfg.get("network") or {}).get("backend_port", 8083))
+    try:
+        runtime_id = resolve_runtime_active_profile_id(profiles, port)
+    except Exception:
+        runtime_id = ""
+    if runtime_id:
+        low = runtime_id.lower()
+        for p in profiles:
+            if str(p.get("id") or "").strip().lower() == low:
+                return apply_engine_profile(node_cfg, p)
     return apply_engine_profile(node_cfg, profiles[0])
 
 
@@ -1172,8 +1368,13 @@ class StrataTrayManager:
         self.switch_error = ""
         self._last_switch_seq = None
         self.profiles = self._load_local_profiles_fallback()
-        self.active_profile_id = str(node_cfg.get("_active_profile_id") or "")
-        self.active_profile_name = str(node_cfg.get("_active_profile") or self.model_name)
+        active_fb = next((p for p in self.profiles if isinstance(p, dict) and p.get("active")), None)
+        if active_fb is not None:
+            self.active_profile_id = str(active_fb.get("id") or "")
+            self.active_profile_name = str(active_fb.get("name") or self.model_name)
+        else:
+            self.active_profile_id = str(node_cfg.get("_active_profile_id") or "")
+            self.active_profile_name = str(node_cfg.get("_active_profile") or self.model_name)
         self._last_profiles_sig = None
         self._last_icon_sig = None
         self.icon = None
@@ -1464,15 +1665,21 @@ class StrataTrayManager:
         return t
 
     def _load_local_profiles_fallback(self):
-        """网关离线或旧版本时的本地配置回退读取（动态读盘，不写死模型名）。"""
+        """网关离线或旧版本时的本地配置回退读取（以真实引擎/运行态线索动态判定 active）。"""
         try:
             cfg, _prof, _doc = cm.load_node_config(BASE_DIR)
         except Exception:
             cfg = self.node_cfg or {}
         raw_profs = get_engine_profiles(cfg)
-        active_id = str(self.node_cfg.get("_active_profile_id") or "").strip().lower()
         out = []
         if raw_profs:
+            try:
+                active_id = resolve_runtime_active_profile_id(raw_profs, self.eng_port)
+            except Exception:
+                active_id = ""
+            if not active_id:
+                active_id = str(self.node_cfg.get("_active_profile_id") or "").strip()
+            active_id = active_id.lower()
             for p in raw_profs:
                 pid = str(p.get("id") or "")
                 pname = str(p.get("name") or p.get("local_model_id") or pid)
@@ -1661,6 +1868,26 @@ class StrataTrayManager:
             head = f"Strata ({self.gw_port}) {ver} · {sync_short}"
         return f"{head} | {self.status_text} | {self.model_name}"[:120]
 
+    def _is_profile_active(self, pid):
+        low = str(pid or "").strip().lower()
+        if not low:
+            return False
+        if self.active_profile_id:
+            return low == str(self.active_profile_id).strip().lower()
+        for p in self.profiles or []:
+            if isinstance(p, dict) and str(p.get("id") or "").strip().lower() == low:
+                return bool(p.get("active"))
+        return False
+
+    def _verify_running_profile_id(self):
+        """点击时实时探针校验真实引擎正在运行的模型档案，避免陈旧 active 短路。"""
+        prof_list = self.profiles or self._load_local_profiles_fallback()
+        try:
+            ident = probe_backend_identity(self.eng_port, timeout=0.5)
+            return match_profile_id_from_identity(prof_list, ident)
+        except Exception:
+            return ""
+
     def _build_menu(self):
         from pystray import Menu, MenuItem
 
@@ -1697,13 +1924,18 @@ class StrataTrayManager:
             self._stop_event.set()
             if g_engine_tailer is not None:
                 g_engine_tailer.stop(timeout=0.5)
+            if self.icon:
+                try:
+                    self.icon.stop()
+                except Exception:
+                    pass
+                time.sleep(0.25)
             try:
                 import stop_services
-                stop_services.stop_all()
+                stop_services.stop_all(signal_launcher=False)
+                stop_services.clear_launcher_pid(expected_pid=os.getpid(), runtime_dir=RUNTIME_DIR)
             except Exception as e:
                 print(f"[STOP] 停止服务时发生异常: {e}", flush=True)
-            if self.icon:
-                self.icon.stop()
             os._exit(0)
 
         badge = "🟢" if self.state == "running" else ("🟡" if self.state == "gateway_only" else "🔴")
@@ -1759,25 +1991,27 @@ class StrataTrayManager:
                 pname = str(p.get("name") or p.get("local_model_id") or pid)
                 if not pid:
                     continue
-                is_act = bool(p.get("active")) or (bool(self.active_profile_id) and pid.lower() == self.active_profile_id.lower())
+                is_act = self._is_profile_active(pid)
                 ctx_v = int(p.get("max_context") or 0)
                 ctx_tag = f" ({ctx_v // 1024}K)" if ctx_v > 0 else ""
                 item_label = f"{pname}{ctx_tag}"
 
-                def _make_pick(_pid, _pname, _act):
+                def _make_pick(_pid, _pname, _is_act):
                     def _on_pick(_i, _it):
-                        if _act:
-                            return
+                        if self._is_profile_active(_pid):
+                            truth_id = self._verify_running_profile_id()
+                            if truth_id and truth_id.lower() == _pid.lower():
+                                return
                         self.switch_model_async(_pid, _pname)
                     return _on_pick
 
-                def _make_checked(_act):
-                    return lambda _it: _act
+                def _make_checked(_pid):
+                    return lambda _it: self._is_profile_active(_pid)
 
                 sub_items.append(MenuItem(
                     item_label,
                     _make_pick(pid, pname, is_act),
-                    checked=_make_checked(is_act),
+                    checked=_make_checked(pid),
                     enabled=self._gw_online,
                 ))
             if not sub_items:
@@ -1824,11 +2058,18 @@ class StrataTrayManager:
             ok_gw, d_gw = probe_json(f"http://127.0.0.1:{self.gw_port}/api/cluster/status", timeout=0.6)
             if not ok_gw:
                 ok_gw, d_gw = probe_json(f"http://127.0.0.1:{self.gw_port}/health", timeout=0.6)
-        ok_eng, d_eng = probe_json(f"http://127.0.0.1:{self.eng_port}/health", timeout=0.6)
+        eng_ident = probe_backend_identity(self.eng_port, timeout=0.6)
+        ok_eng = bool(eng_ident.get("online"))
+        d_eng = eng_ident.get("health") if isinstance(eng_ident.get("health"), dict) else {}
+        eng_health_model = str(d_eng.get("model") or d_eng.get("name") or "").strip()
+        eng_token_model = next(iter(sorted(str(t) for t in (eng_ident.get("tokens") or []) if t)), "")
 
         if ok_gw and (ok_eng or d_gw.get("backend_online") or d_gw.get("backend_up")):
             new_state = "running"
-            new_model = d_gw.get("local_model_id") or d_gw.get("model") or d_eng.get("model") or self.model_name
+            if ok_eng:
+                new_model = eng_health_model or eng_token_model or d_gw.get("local_model_id") or d_gw.get("model") or self.model_name
+            else:
+                new_model = d_gw.get("local_model_id") or d_gw.get("model") or self.model_name
             ok_st, st_d = probe_json(f"http://127.0.0.1:{self.gw_port}/v1/stats", timeout=0.5)
             sm = (st_d.get("strata_metrics") or {}) if ok_st else {}
             spd = (st_d.get("speed_today") or {}) if ok_st else {}
@@ -1843,7 +2084,7 @@ class StrataTrayManager:
         elif ok_eng:
             new_state = "gateway_only"
             new_status = f"仅引擎在线 ({self.gw_port} 网关未启动)"
-            new_model = d_eng.get("model") or self.model_name
+            new_model = eng_health_model or eng_token_model or self.model_name
         else:
             new_state = "stopped"
             new_status = "未运行 (服务已停止)"
@@ -1951,6 +2192,33 @@ class StrataTrayManager:
             new_profiles = self._load_local_profiles_fallback()
             new_eng_state = "stopped" if new_state == "stopped" else new_eng_state
 
+        engine_truth_id = ""
+        if ok_eng and new_profiles and new_sw_state != "switching" and not self._switching:
+            try:
+                engine_truth_id = match_profile_id_from_identity(new_profiles, eng_ident)
+            except Exception:
+                engine_truth_id = ""
+            if engine_truth_id:
+                low_t = str(engine_truth_id).lower()
+                truth_profile = next(
+                    (p for p in new_profiles if isinstance(p, dict) and str(p.get("id") or "").lower() == low_t),
+                    None,
+                )
+                if str(new_act_pid or "").lower() != low_t:
+                    new_act_pid = str((truth_profile or {}).get("id") or engine_truth_id)
+                if truth_profile is not None:
+                    new_act_pname = str(truth_profile.get("name") or truth_profile.get("local_model_id") or new_act_pname)
+                new_profiles = [
+                    dict(p, active=(str(p.get("id") or "").lower() == low_t))
+                    if isinstance(p, dict) else p
+                    for p in new_profiles
+                ]
+                if str(self.node_cfg.get("_active_profile_id") or "").lower() != str(new_act_pid or "").lower():
+                    self.node_cfg["_active_profile_id"] = str(new_act_pid or "")
+                    self.node_cfg["_active_profile"] = str(new_act_pname or "")
+                elif new_act_pname and self.node_cfg.get("_active_profile") != new_act_pname:
+                    self.node_cfg["_active_profile"] = str(new_act_pname)
+
         new_prof_sig = tuple(
             (str(p.get("id") or ""), str(p.get("name") or ""), int(p.get("max_context") or 0), bool(p.get("active")))
             for p in (new_profiles or []) if isinstance(p, dict)
@@ -2005,6 +2273,8 @@ class StrataTrayManager:
                 pass
 
     def start(self):
+        if self.icon is not None:
+            return "托盘已激活（复用现有图标，禁止重复创建）"
         if sys.platform != "win32":
             return "非 Windows 平台（纯控制台模式）"
         try:
@@ -2673,7 +2943,11 @@ def start_backend(node_cfg, cfg_path=None, mock=False, ctx_override=0, theme_mod
     net = node_cfg.get("network") or {}
     port = int(net.get("backend_port", 8083))
     if is_port_open(port):
-        log_stage("引擎", f"推理引擎 :{port} 已在运行中，直接挂载", "ok", theme_mode)
+        ident = probe_backend_identity(port, timeout=0.5)
+        h = ident.get("health") if isinstance(ident.get("health"), dict) else {}
+        actual_model = str(h.get("model") or h.get("name") or "").strip()
+        extra = f"（实际运行模型: {actual_model}）" if actual_model else ""
+        log_stage("引擎", f"推理引擎 :{port} 已在运行中，直接挂载{extra}", "ok", theme_mode)
         return None
     spec = build_engine_command_and_config(node_cfg, ctx_override=ctx_override, mock=mock, write_files=True)
     if spec["mode"] == "strata" and spec["server_py"] and not os.path.isfile(spec["server_py"]):
@@ -2738,7 +3012,104 @@ def start_backend(node_cfg, cfg_path=None, mock=False, ctx_override=0, theme_mod
     return proc
 
 
+_LAUNCHER_MUTEX_NAME = "Local\\StrataStack_Launcher_Mutex"
+_LAUNCHER_MUTEX_HANDLE = None
+
+
+def acquire_launcher_mutex(mutex_name=_LAUNCHER_MUTEX_NAME):
+    """Windows 命名互斥锁防止重复 launcher/双托盘；返回 False 表示已有实例存活。"""
+    global _LAUNCHER_MUTEX_HANDLE
+    if os.name != "nt":
+        return True
+    try:
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+        k32.CreateMutexW.restype = wintypes.HANDLE
+        k32.GetLastError.argtypes = []
+        k32.GetLastError.restype = wintypes.DWORD
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        handle = k32.CreateMutexW(None, False, str(mutex_name))
+        last_err = int(ctypes.get_last_error())
+        if not last_err:
+            last_err = int(k32.GetLastError())
+        if not handle:
+            return True
+        if last_err == 183:  # GetLastError() == 183 (ERROR_ALREADY_EXISTS)
+            try:
+                k32.CloseHandle(handle)
+            except Exception:
+                pass
+            return False
+        _LAUNCHER_MUTEX_HANDLE = handle
+        return True
+    except Exception:
+        return True
+
+
+def _log_launcher_singleton(msg):
+    try:
+        os.makedirs(LOGS_DIR, exist_ok=True)
+        path = os.path.join(LOGS_DIR, f"launcher_{time.strftime('%Y%m%d')}.log")
+        with open(path, "a", encoding="utf-8", errors="replace") as fp:
+            fp.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}\n")
+            fp.flush()
+    except Exception:
+        pass
+
+
+def _start_launcher_stop_watcher(tray, bg_stop, theme_mode=None):
+    """监听 stop_services 写入的优雅停服信号：先 icon.stop() 清理托盘，再退出进程。"""
+    def _watch():
+        try:
+            import stop_services
+            sig_path = stop_services.launcher_stop_file(RUNTIME_DIR)
+        except Exception:
+            sig_path = os.path.join(RUNTIME_DIR, "launcher.stop")
+        my_pid = os.getpid()
+        while not tray._stop_event.is_set():
+            try:
+                if os.path.isfile(sig_path):
+                    with open(sig_path, "r", encoding="utf-8") as f:
+                        req = json.load(f)
+                    pids = [int(x) for x in ((req or {}).get("pids") or [])]
+                    if my_pid in pids:
+                        log_stage("提示", "收到外部停服信号，正在优雅关闭托盘并退出...", "warn", theme_mode)
+                        _gateway_manual_stop.set()
+                        _gateway_shutting_down.set()
+                        bg_stop.set()
+                        tray._stop_event.set()
+                        if g_engine_tailer is not None:
+                            try:
+                                g_engine_tailer.stop(timeout=0.5)
+                            except Exception:
+                                pass
+                        tray.stop()
+                        time.sleep(0.45)
+                        try:
+                            import stop_services
+                            stop_services.clear_launcher_pid(expected_pid=my_pid, runtime_dir=RUNTIME_DIR)
+                        except Exception:
+                            pass
+                        os._exit(0)
+            except Exception:
+                pass
+            time.sleep(0.25)
+    t = threading.Thread(target=_watch, daemon=True, name="launcher-stop-watch")
+    t.start()
+    return t
+
+
 def main():
+    if not acquire_launcher_mutex():
+        msg = f"[LAUNCHER] 检测到已有 Strata 启动器存活（互斥锁 {_LAUNCHER_MUTEX_NAME}），本次启动已退出以避免重复托盘。"
+        try:
+            print(msg, flush=True)
+        except Exception:
+            pass
+        _log_launcher_singleton(msg)
+        return
     node_cfg, _profile, _doc = cm.load_node_config(BASE_DIR)
     ap = argparse.ArgumentParser(description="Strata 统一启动器（支持 strata / basalt / command 与 sidecars）")
     ap.add_argument("--mock", action="store_true", help="以 mock 引擎启动后端（strata 模式）")
@@ -2762,26 +3133,64 @@ def main():
         return
 
     render_dashboard_banner(node_cfg, hw, theme_mode=theme_mode)
+    backend_port = int((node_cfg.get("network") or {}).get("backend_port", 8083))
+    existing_profile = None
     if not args.gateway_only and not args.tray_only:
-        chosen_cfg = select_engine_profile(
-            node_cfg, selector=args.profile, interactive=True,
-            theme_mode=theme_mode, timeout_s=auto_timeout,
-        )
+        if is_port_open(backend_port):
+            profs_all = get_engine_profiles(node_cfg)
+            try:
+                running_id = match_profile_id_from_identity(
+                    profs_all, probe_backend_identity(backend_port, timeout=0.6),
+                )
+            except Exception:
+                running_id = ""
+            if running_id:
+                for p in profs_all:
+                    if str(p.get("id") or "").lower() == str(running_id).lower():
+                        existing_profile = p
+                        break
+        if existing_profile is not None:
+            ep_name = str(existing_profile.get("name") or existing_profile.get("local_model_id") or existing_profile.get("id"))
+            if args.profile:
+                sel_low = str(args.profile).strip().lower()
+                cands = {str(existing_profile.get(k) or "").lower() for k in ("id", "name", "local_model_id")}
+                if sel_low and sel_low not in cands and not sel_low.isdigit():
+                    log_stage(
+                        "引擎",
+                        f":{backend_port} 已运行实际模型 [{ep_name}]，忽略 --profile {args.profile} 并以实际运行引擎为准。",
+                        "warn", theme_mode,
+                    )
+            chosen_cfg = apply_engine_profile(node_cfg, existing_profile)
+            log_stage("引擎", f"检测到 :{backend_port} 已有引擎运行 [{ep_name}]，按实际运行引擎对齐启动配置", "info", theme_mode)
+        else:
+            chosen_cfg = select_engine_profile(
+                node_cfg, selector=args.profile, interactive=True,
+                theme_mode=theme_mode, timeout_s=auto_timeout,
+            )
         if chosen_cfg is None:
             log_stage("提示", "已取消启动。", "info", theme_mode)
             return
         node_cfg = chosen_cfg
 
+    try:
+        import stop_services
+        stop_services.write_launcher_pid(os.getpid(), runtime_dir=RUNTIME_DIR)
+    except Exception:
+        pass
+
+    bg_stop = threading.Event()
     tray = StrataTrayManager(node_cfg)
     tray_msg = tray.start()
     log_stage("托盘", tray_msg, "info", theme_mode)
+    _start_launcher_stop_watcher(tray, bg_stop, theme_mode=theme_mode)
 
     if not args.tray_only:
         if not args.gateway_only:
             mdl = node_cfg.get("model") or {}
             eff_ctx = args.ctx or mdl.get("max_context", 131072)
             label = f"{mdl.get('name', 'mock')} (Mock)" if args.mock else (mdl.get("name") or mdl.get("local_model_id") or "local-model")
-            write_active_backend(label, eff_ctx, profile_id=str(node_cfg.get("_active_profile_id") or ""))
+            if not is_port_open(backend_port) or existing_profile is not None:
+                write_active_backend(label, eff_ctx, profile_id=str(node_cfg.get("_active_profile_id") or ""))
             start_backend(node_cfg, mock=args.mock, ctx_override=args.ctx, theme_mode=theme_mode)
         sc_list = get_enabled_sidecars(node_cfg)
         if sc_list:
@@ -2792,7 +3201,6 @@ def main():
             webbrowser.open(f"http://127.0.0.1:{int((node_cfg.get('network') or {}).get('listen_port', 8081))}/dashboard")
 
     render_ready_summary(node_cfg, tray_msg, theme_mode=theme_mode)
-    bg_stop = threading.Event()
     global g_engine_tailer
     if not args.tray_only:
         eng_cfg = node_cfg.get("engine") or {}
@@ -2828,9 +3236,11 @@ def main():
         if g_engine_tailer is not None:
             g_engine_tailer.stop(timeout=0.5)
         tray.stop()
+        time.sleep(0.25)
         try:
             import stop_services
-            stop_services.stop_all()
+            stop_services.stop_all(signal_launcher=False)
+            stop_services.clear_launcher_pid(expected_pid=os.getpid(), runtime_dir=RUNTIME_DIR)
         except Exception as e:
             log_stage("错误", f"停止服务时发生异常: {e}", "err", theme_mode)
 
